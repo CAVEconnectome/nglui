@@ -2,6 +2,23 @@
 
 This project attempts to follow [Semantic Versioning](https://semver.org) and uses [Keep-a-Changelog formatting](https://keepachangelog.com/en/1.0.0/). But I make mistakes sometimes.
 
+## [4.10.0] - 2026-12-10
+
+### Added
+
+- **Skeletons**: `SkeletonManager.upload_skeletons` uploads many skeletons in batches from a mapping or a lazy iterable of `(root_id, data)` pairs.
+- **Skeletons**: `SkeletonManager.upload_segment_properties` uploads segment properties next to the skeletons and links them from the info file.
+
+### Changed
+
+- **Skeletons**: Vertex attribute data is checked on upload: a wrong length, non-numeric data, or integers too large for `float32` raise, and missing or unrecognized attributes warn. Boolean data is stored as 0 and 1.
+
+### Fixed
+
+- **SegmentProperties**: `tag_value_cols` failed on pandas string-dtype columns, such as those from `read_feather`, with an `AttributeError`.
+- **Skeletons**: Opening an existing skeleton bucket whose vertex attributes differ from the requested ones raised a `KeyError` instead of `InfoMismatchException`.
+- **Docs**: The `upload_skeleton` example on the Skeletons page had a syntax error and used a wrong argument name.
+
 ## [4.9.0] - 2026-09-22
 
 ### Added

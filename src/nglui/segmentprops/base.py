@@ -225,14 +225,16 @@ def _make_tag_map(
     unique_tags = {}
     for col in value_columns:
         col_tags = df[col].unique()
-        if isinstance(col_tags, np.ndarray):
-            unique_tags[col] = sorted(
-                [x for x in col_tags.tolist() if not is_null_value(x)]
-            )
-        else:
+        if isinstance(col_tags, pd.Categorical):
+            # Keep the categorical's own order
             unique_tags[col] = [
                 x for x in col_tags.sort_values().tolist() if not is_null_value(x)
             ]
+        else:
+            # ndarray, or an extension array such as pandas' StringArray
+            unique_tags[col] = sorted(
+                [x for x in col_tags.tolist() if not is_null_value(x)]
+            )
     for col in bool_columns:
         unique_tags[col] = [col]
     vals, counts = np.unique(

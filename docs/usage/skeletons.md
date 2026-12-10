@@ -40,14 +40,49 @@ skm = skeletons.SkeletonManager(
 )
 
 skm.upload_skeleton(
-    root_id=12345),
+    root_id=12345,
     vertices=sk['vertices'],
     edges=sk['edges'],
-    vertex_attributes={'radius': sk['radius']},
+    vertex_attribute_data={'radius': sk['radius']},
 )
 ```
 
 This will create the appropriate structure in the bucket, including an `info` file that describes the skeletons and their attributes, and then upload this skeleton.
+
+Vertex attributes are stored as `float32`, the only attribute type Neuroglancer renders reliably for skeletons.
+Integer and boolean data are converted, and integers larger than 2^24, which `float32` cannot hold exactly, raise an error.
+Non-numeric data, such as compartment names, must be mapped to integer codes first.
+An attribute missing from `vertex_attribute_data` is filled with zeros, with a warning; data under a name that is not one of the manager's attributes, usually a typo, is ignored with a warning.
+
+## Uploading many skeletons
+
+`upload_skeletons` takes a mapping from root id to skeleton data, or an iterable of `(root_id, data)` pairs, where each `data` dictionary has the same keys as the arguments of `upload_skeleton`.
+Skeletons are uploaded in batches and consumed lazily, so a generator that loads each skeleton in turn keeps memory use low.
+For example, with cells stored as [ossify](https://github.com/ceesem/ossify) files:
+
+``` py
+import ossify
+
+attributes = ["radius", "compartment"]
+skm = skeletons.SkeletonManager(client, "gs://my-bucket/ngl-skeletons", vertex_attributes=attributes, initialize_info=True)
+skm.upload_skeletons(
+    (root_id, ossify.export_skeleton_arrays(cell, attributes))
+    for root_id, cell in ossify.load_cells(osy_paths, n_threads=8)
+)
+```
+
+## Segment properties
+
+Per-cell information such as cell types can be uploaded next to the skeletons as [segment properties](segmentprops.md), so Neuroglancer shows labels and tags for every cell in a layer using the skeleton source:
+
+``` py
+from nglui.segmentprops import SegmentProperties
+
+props = SegmentProperties.from_dataframe(cell_df, id_col="pt_root_id", label_col="cell_type", tag_value_cols="cell_type")
+skm.upload_segment_properties(props)
+```
+
+Uploading again replaces the previous properties.
 You will be able to see the skeleton in Neuroglance if this location is added as a source for a segmentation layer.
 The source path needed for Neuroglancer can be found at the `skm.skeleton_source` property, which will be something like `precomputed://gs://my-bucket/ngl-skeletons`.
 

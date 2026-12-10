@@ -1,4 +1,7 @@
-from typing import Optional, Union
+import json
+import warnings
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Optional, Union
 
 import caveclient
 import numpy as np
@@ -7,7 +10,11 @@ import pandas as pd
 from ..statebuilder.ngl_components import SegmentationLayer
 from ..statebuilder.shaders import shader_base
 
+if TYPE_CHECKING:
+    from ..segmentprops import SegmentProperties
+
 try:
+    import cloudfiles
     import cloudvolume
 
     use_cloudvolume = True
@@ -20,6 +27,11 @@ class InfoMismatchException(Exception):
 
 
 __all__ = ["SkeletonManager", "InfoMismatchException"]
+
+SEGMENT_PROPERTIES_KEY = "segment_properties"
+# Neuroglancer skeleton attributes are stored as float32, which holds integers
+# exactly only up to 2**24 in magnitude.
+FLOAT32_EXACT_INT = 2**24
 
 
 class SkeletonManager:
@@ -128,6 +140,7 @@ class SkeletonManager:
             )
             cv_info = self.cv.info.copy()
             cv_info.pop("vertex_attributes")
+            cv_info.pop(SEGMENT_PROPERTIES_KEY, None)
             if cv_info != self.info:
                 raise InfoMismatchException(
                     "CloudVolume bucket exists with different info than requested."
@@ -140,7 +153,7 @@ class SkeletonManager:
                 != self._generate_skeleton_metadata()["vertex_attributes"]
             ):
                 raise InfoMismatchException(
-                    f"CloudVolume bucket exists with different skeleton attributes than requested. Expected: {self.vertex_attribute_names}, Found: {[a['name'] for a in self.cv.skeleton.meta.info['vertex_attributes']]}"
+                    f"CloudVolume bucket exists with different skeleton attributes than requested. Expected: {self.vertex_attribute_names}, Found: {[a['id'] for a in self.cv.skeleton.meta.info['vertex_attributes']]}"
                 )
         except cloudvolume.exceptions.InfoUnavailableError:
             if self.initialize_info:
@@ -171,8 +184,16 @@ class SkeletonManager:
         """
         Create a skeleton object with the given vertices, edges, and root ID.
         """
+        vertices = np.asarray(vertices)
+        if vertices.ndim != 2 or vertices.shape[1] != 3:
+            raise ValueError(
+                f"Skeleton {root_id}: vertices must have shape (N, 3), got {vertices.shape}."
+            )
         if edges is None:
             edges = np.zeros((0, 2), dtype=np.uint32)
+        attribute_values = self._format_attribute_values(
+            root_id, len(vertices), vertex_attribute_data
+        )
         skel = cloudvolume.Skeleton(
             vertices=vertices.astype(np.float32),
             edges=edges,
@@ -181,17 +202,67 @@ class SkeletonManager:
             vertex_types=None,
             extra_attributes=self.vertex_attributes,
         )
-        if len(self.vertex_attributes) > 0:
-            for attribute in self.vertex_attributes:
-                skel.__setattr__(
-                    attribute["id"],
-                    np.array(
-                        vertex_attribute_data.get(
-                            attribute["id"], np.zeros(len(vertices))
-                        )
-                    ),
-                )
+        for name, values in attribute_values.items():
+            skel.__setattr__(name, values)
         return skel
+
+    def _format_attribute_values(
+        self,
+        root_id: int,
+        n_vertices: int,
+        vertex_attribute_data: Optional[Union[dict, pd.DataFrame]],
+    ) -> dict:
+        """
+        Check vertex attribute data against the manager's attributes and convert it to float32.
+        """
+        data = vertex_attribute_data if vertex_attribute_data is not None else {}
+        names = self.vertex_attribute_names
+        provided = [str(k) for k in data.keys()]
+        missing = [name for name in names if name not in provided]
+        if missing:
+            warnings.warn(
+                f"Skeleton {root_id}: no data for vertex attribute(s) {missing}; "
+                "they will be filled with zeros.",
+                stacklevel=4,
+            )
+        unused = [key for key in provided if key not in names]
+        if unused:
+            warnings.warn(
+                f"Skeleton {root_id}: ignoring data for {unused}, which are not "
+                f"vertex attributes of this manager ({names}).",
+                stacklevel=4,
+            )
+        values = {}
+        for name in names:
+            if name not in provided:
+                values[name] = np.zeros(n_vertices, dtype=np.float32)
+                continue
+            array = np.asarray(data[name])
+            if array.shape != (n_vertices,):
+                raise ValueError(
+                    f"Skeleton {root_id}: vertex attribute {name!r} has shape "
+                    f"{array.shape}, expected ({n_vertices},)."
+                )
+            if array.dtype.kind == "b":
+                array = array.astype(np.uint8)
+            if array.dtype.kind not in "iuf":
+                raise TypeError(
+                    f"Skeleton {root_id}: vertex attribute {name!r} has dtype "
+                    f"{array.dtype}; vertex attributes must be numeric. Map "
+                    "categories to integer codes first."
+                )
+            if (
+                array.dtype.kind in "iu"
+                and len(array)
+                and np.abs(array.astype(np.float64)).max() > FLOAT32_EXACT_INT
+            ):
+                raise ValueError(
+                    f"Skeleton {root_id}: vertex attribute {name!r} has integers "
+                    "larger than 2**24, which the float32 skeleton format cannot "
+                    "store exactly."
+                )
+            values[name] = array.astype(np.float32)
+        return values
 
     def upload_skeleton(
         self,
@@ -226,6 +297,114 @@ class SkeletonManager:
         )
         self.cv.skeleton.upload(skel)
         self._uploaded_root_ids.add(root_id)
+
+    def upload_skeletons(
+        self,
+        skeletons: Union[Mapping[int, dict], Iterable[tuple[int, dict]]],
+        batch_size: int = 100,
+    ) -> list[int]:
+        """
+        Upload many skeletons, in batches.
+
+        Skeletons are consumed lazily, so a generator that loads or computes
+        each one is never held in memory all at once.
+
+        Parameters
+        ----------
+        skeletons : Union[Mapping[int, dict], Iterable[tuple[int, dict]]]
+            Either a mapping from root ID to skeleton data, or an iterable of
+            `(root_id, data)` pairs. Each `data` is a dictionary with keys
+            `vertices`, and optionally `edges` and `vertex_attribute_data`,
+            matching the arguments of `upload_skeleton`.
+        batch_size : int, optional
+            Number of skeletons to upload per request batch, by default 100.
+
+        Returns
+        -------
+        list[int]
+            Root IDs uploaded, in order.
+
+        Examples
+        --------
+        Uploading cells loaded from ossify files:
+
+        ``` py
+        skm.upload_skeletons(
+            (root_id, ossify.export_skeleton_arrays(cell, ["radius", "compartment"]))
+            for root_id, cell in ossify.load_cells(paths, n_threads=8)
+        )
+        ```
+        """
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be at least 1, got {batch_size}")
+        items = skeletons.items() if isinstance(skeletons, Mapping) else skeletons
+        uploaded = []
+        batch = []
+        batch_ids = []
+
+        def _flush():
+            if batch:
+                self.cv.skeleton.upload(batch)
+                self._uploaded_root_ids.update(batch_ids)
+                uploaded.extend(batch_ids)
+                batch.clear()
+                batch_ids.clear()
+
+        for root_id, data in items:
+            unknown = set(data) - {"vertices", "edges", "vertex_attribute_data"}
+            if unknown:
+                raise ValueError(
+                    f"Skeleton {root_id}: unexpected keys {sorted(unknown)}; expected "
+                    "'vertices', 'edges' and 'vertex_attribute_data'."
+                )
+            batch.append(
+                self._create_skeleton(
+                    vertices=data["vertices"],
+                    edges=data.get("edges"),
+                    root_id=int(root_id),
+                    vertex_attribute_data=data.get("vertex_attribute_data"),
+                )
+            )
+            batch_ids.append(int(root_id))
+            if len(batch) >= batch_size:
+                _flush()
+        _flush()
+        return uploaded
+
+    def upload_segment_properties(
+        self, segment_properties: Union["SegmentProperties", dict]
+    ) -> None:
+        """
+        Upload segment properties alongside the skeletons and link them from the info file.
+
+        Neuroglancer then shows the properties (labels, tags, numbers) for cells
+        in any segmentation layer that uses this skeleton source.
+        Uploading again replaces the previous properties.
+
+        Parameters
+        ----------
+        segment_properties : Union[SegmentProperties, dict]
+            A `SegmentProperties` object, such as from `SegmentProperties.from_dataframe`,
+            or its `to_dict()` output.
+        """
+        if isinstance(segment_properties, dict):
+            props = segment_properties
+        else:
+            props = segment_properties.to_dict()
+        if props.get("@type") != "neuroglancer_segment_properties":
+            raise ValueError(
+                "segment_properties must be a SegmentProperties object or a "
+                "neuroglancer_segment_properties info dictionary."
+            )
+        cloudfiles.CloudFiles(self.cv.cloudpath).put(
+            f"{SEGMENT_PROPERTIES_KEY}/info",
+            json.dumps(props).encode("utf-8"),
+            content_type="application/json",
+            compress=None,
+            cache_control="no-cache",
+        )
+        self.cv.info[SEGMENT_PROPERTIES_KEY] = SEGMENT_PROPERTIES_KEY
+        self.cv.commit_info()
 
     @property
     def uploaded_root_ids(self) -> list[int]:

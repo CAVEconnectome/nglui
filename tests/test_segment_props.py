@@ -346,3 +346,26 @@ class TestMissingValuesInBoolTags:
         ).to_dict()
         tag_prop = [p for p in props["inline"]["properties"] if p["type"] == "tags"][0]
         assert [bool(v) for v in tag_prop["values"]] == [True, False, True]
+
+
+class TestValueTagColumnDtypes:
+    """Value tags work for every column dtype pandas produces, e.g. from read_feather."""
+
+    @pytest.mark.parametrize(
+        "column",
+        [
+            ["b", "a", None, "b"],
+            pd.array(["b", "a", None, "b"], dtype="string"),
+            pd.Categorical(["b", "a", None, "b"], categories=["b", "a"]),
+        ],
+    )
+    def test_value_tags(self, column):
+        props = SegmentProperties.from_dataframe(
+            pd.DataFrame({"pt_root_id": [1, 2, 3, 4], "t": column}),
+            id_col="pt_root_id",
+            tag_value_cols=["t"],
+        ).to_dict()
+        tag_prop = [p for p in props["inline"]["properties"] if p["type"] == "tags"][0]
+        assert sorted(tag_prop["tags"]) == ["a", "b"]
+        named = [[tag_prop["tags"][i] for i in v] for v in tag_prop["values"]]
+        assert named == [["b"], ["a"], [], ["b"]]
