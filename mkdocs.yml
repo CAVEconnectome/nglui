@@ -15,6 +15,7 @@ nav:
     - Other Features:
       - usage/skeletons.md
       - usage/segmentprops.md
+      - usage/annotations.md
       - usage/parser.md
 - Function Reference:
     - reference/statebuilder.md
