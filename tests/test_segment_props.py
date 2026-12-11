@@ -312,3 +312,60 @@ def test_random_sampler(test_df):
         random_column_prefix="random_sample_test",
     )
     assert "random_sample_test_2" in props.to_dataframe().columns
+
+
+class TestMissingValuesInBoolTags:
+    """A segment with no flag value is not a flagged segment.
+
+    `np.flatnonzero` on the raw column counts NaN as non-zero, so a missing flag was
+    reported as set -- silently, and in the direction that invents data.
+    """
+
+    @pytest.mark.parametrize(
+        "column",
+        [
+            [True, np.nan, False],
+            pd.array([1, 0, None], dtype="Int64"),
+            pd.array([True, None, False], dtype="boolean"),
+        ],
+    )
+    def test_missing_is_not_tagged(self, column):
+        props = SegmentProperties.from_dataframe(
+            pd.DataFrame({"pt_root_id": [1, 2, 3], "f": column}),
+            id_col="pt_root_id",
+            tag_bool_cols=["f"],
+        ).to_dict()
+        tag_prop = [p for p in props["inline"]["properties"] if p["type"] == "tags"][0]
+        assert [bool(v) for v in tag_prop["values"]] == [True, False, False]
+
+    def test_ordinary_bools_are_unaffected(self):
+        props = SegmentProperties.from_dataframe(
+            pd.DataFrame({"pt_root_id": [1, 2, 3], "f": [True, False, True]}),
+            id_col="pt_root_id",
+            tag_bool_cols=["f"],
+        ).to_dict()
+        tag_prop = [p for p in props["inline"]["properties"] if p["type"] == "tags"][0]
+        assert [bool(v) for v in tag_prop["values"]] == [True, False, True]
+
+
+class TestValueTagColumnDtypes:
+    """Value tags work for every column dtype pandas produces, e.g. from read_feather."""
+
+    @pytest.mark.parametrize(
+        "column",
+        [
+            ["b", "a", None, "b"],
+            pd.array(["b", "a", None, "b"], dtype="string"),
+            pd.Categorical(["b", "a", None, "b"], categories=["b", "a"]),
+        ],
+    )
+    def test_value_tags(self, column):
+        props = SegmentProperties.from_dataframe(
+            pd.DataFrame({"pt_root_id": [1, 2, 3, 4], "t": column}),
+            id_col="pt_root_id",
+            tag_value_cols=["t"],
+        ).to_dict()
+        tag_prop = [p for p in props["inline"]["properties"] if p["type"] == "tags"][0]
+        assert sorted(tag_prop["tags"]) == ["a", "b"]
+        named = [[tag_prop["tags"][i] for i in v] for v in tag_prop["values"]]
+        assert named == [["b"], ["a"], [], ["b"]]

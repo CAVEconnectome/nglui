@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import warnings
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from functools import partial
@@ -12,16 +13,18 @@ try:
 except ImportError:
     from typing_extensions import Self
 
+import attrs
 import caveclient
 import numpy as np
 import pandas as pd
 from attrs import define, field
-from neuroglancer import Viewer, viewer_state
+from neuroglancer import Viewer, equivalence_map, viewer_state
 from neuroglancer.coordinate_space import CoordinateSpace
 from neuroglancer.json_wrappers import optional, wrapped_property
 
 from ..segmentprops import SegmentProperties
-from ..utils import convert_arrow_to_numpy
+from ..utils import convert_arrow_to_numpy, is_missing_value, truthy_mask
+from .capabilities import get_default_capabilities, parse_capabilities
 from .ngl_annotations import (
     MAX_TAG_COUNT,
     AnnotationBase,
@@ -30,24 +33,61 @@ from .ngl_annotations import (
     LineAnnotation,
     PointAnnotation,
     PolylineAnnotation,
-    make_annotation_properties,
-    make_bindings,
+    strategy_for_capabilities,
     strip_numpy_types,
+    unique_tags,
 )
 from .shaders import DEFAULT_SHADER_MAP
+from .tools import ANNOTATE_TOOL_TYPES, check_layer_type, coerce_layer_tools
 from .utils import (
+    deep_merge,
+    drop_none,
     is_dict_like,
     is_list_like,
+    one_of,
     parse_color,
     parse_graphene_header,
     parse_graphene_image_url,
     split_point_columns,
 )
+from .viewer_config import SkeletonRendering
 
-# Monkey-patch AnnotationLayer to add swap_visible_segments_on_move property
+# Monkey-patch AnnotationLayer to add swap_visible_segments_on_move property.
+# The key's spelling is not a typo to fix: "swapVisbleSegmentsOnMove" is what
+# Spelunker reads (seung-lab/neuroglancer src/layer/annotation/index.ts). Upstream
+# Neuroglancer has no such key and ignores it.
 viewer_state.AnnotationLayer.swap_visible_segments_on_move = (
     viewer_state.AnnotationLayer.swapVisibleSegmentsOnMove
 ) = wrapped_property("swapVisbleSegmentsOnMove", optional(bool, True))
+
+
+_MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _patch_equivalence_ids() -> None:
+    """Serialize equivalence ids beyond 2**53 as strings.
+
+    Neuroglancer reads states with a plain ``JSON.parse``, which rounds integers
+    past 2**53, and real uint64 root ids are past it -- a merge would silently name
+    different segments. neuroglancer-python means to stringify such ids (its
+    ``json_encoder_default``), but that hook never runs for native ints, so
+    ``EquivalenceMap.to_json`` emits them bare. Neuroglancer accepts either form.
+    """
+    to_json = equivalence_map.EquivalenceMap.to_json
+    if getattr(to_json, "_nglui_safe_ids", False):
+        return
+
+    def safe_to_json(self):
+        return [
+            [str(x) if abs(x) > _MAX_SAFE_INTEGER else x for x in group]
+            for group in to_json(self)
+        ]
+
+    safe_to_json._nglui_safe_ids = True
+    equivalence_map.EquivalenceMap.to_json = safe_to_json
+
+
+_patch_equivalence_ids()
 
 
 class UnmappedDataError(Exception):
@@ -134,10 +174,14 @@ class CoordSpaceTransform:
     matrix = field(default=None, type=list[list[float]])
 
     def __attrs_post_init__(self):
-        if self.output_dimensions is None:
-            self.output_dimensions = None
-        elif not isinstance(self.output_dimensions, CoordSpace):
+        if self.output_dimensions is not None and not isinstance(
+            self.output_dimensions, CoordSpace
+        ):
             self.output_dimensions = CoordSpace(resolution=self.output_dimensions)
+        if self.input_dimensions is not None and not isinstance(
+            self.input_dimensions, CoordSpace
+        ):
+            self.input_dimensions = CoordSpace(resolution=self.input_dimensions)
 
     def to_neuroglancer(self):
         if self.output_dimensions is None:
@@ -197,8 +241,30 @@ class Layer(ABC):
     visible = field(default=True, type=bool, kw_only=True, repr=False)
     archived = field(default=False, type=bool, kw_only=True, repr=False)
     pick = field(default=True, type=bool, kw_only=True, repr=False)
+    extra = field(
+        factory=dict, converter=strip_numpy_types, type=dict, kw_only=True, repr=False
+    )
+    # Bound by the ViewerState, which allocates keys across all layers. A list of
+    # tools, or a mapping of key -> tool (a Tool, Tool class, or tool type name).
+    tools = field(
+        factory=list,
+        converter=coerce_layer_tools,
+        validator=lambda self, attribute, value: self._check_tools(value),
+        kw_only=True,
+        repr=False,
+    )
     _datamaps = field(factory=dict, type=dict, init=False, repr=False)
     _datamap_priority = field(factory=dict, type=dict, init=False, repr=False)
+
+    #: Neuroglancer layer type, for checking tools at construction; None skips it
+    _neuroglancer_type = None
+
+    def _check_tools(self, value: list) -> None:
+        if self._neuroglancer_type is None:
+            return
+        for tool in value:
+            if tool.layer is None or tool.layer == self.name:
+                check_layer_type(tool, self._neuroglancer_type, self.name)
 
     @contextmanager
     def with_datamap(self, datamap: dict):
@@ -272,53 +338,76 @@ class Layer(ABC):
                 return layer
 
     @abstractmethod
-    def to_neuroglancer_layer(self):
+    def to_neuroglancer_layer(self, capabilities=None):
+        """Build the neuroglancer layer object.
+
+        Parameters
+        ----------
+        capabilities : Capabilities, optional
+            What the target deployment supports. Only layers whose output depends on
+            the deployment consult it; the rest accept and ignore it.
+        """
         self._check_fully_mapped()
 
-    def to_dict(self, with_name: bool = True) -> dict:
+    def _build_neuroglancer_layer(self, capabilities=None):
+        """Build the neuroglancer layer, with `extra` merged over it last.
+
+        `extra` is raw Neuroglancer layer JSON (camelCase keys) for options nglui
+        does not wrap. It is deep-merged, so it wins over anything nglui sets, and a
+        value of None removes that key.
+        """
+        layer = self.to_neuroglancer_layer(capabilities=capabilities)
+        if not self.extra:
+            return layer
+        return viewer_state.make_layer(deep_merge(layer.to_json(), self.extra))
+
+    def to_dict(self, with_name: bool = True, capabilities=None) -> dict:
         """Convert the layer to a dictionary.
+
         Parameters
         ----------
         with_name : bool, optional
             Whether to include the name, visibility, and archived states of the layer in the dictionary, by default True.
             These are not typically included until the layer is part of a state, but adding them in allows the resulting data to be passed to a viewer state string.
-        datamap: dict, optional
-            A dictionary with keys being names of DataMap parameters and values being the data to be passed.
-            Must be provided if the layer has any datamaps registered.
+        capabilities : Capabilities, optional
+            What the target Neuroglancer deployment supports, which decides how
+            annotation tags are encoded. Defaults to the module-wide setting.
 
         Returns
         -------
         dict
             The layer as a dictionary.
         """
-        layer_dict = self.to_neuroglancer_layer().to_json()
+        layer_dict = self._build_neuroglancer_layer(capabilities=capabilities).to_json()
         if with_name:
             layer_dict["name"] = self.name
             layer_dict["visible"] = self.visible
             layer_dict["archived"] = self.archived
         return layer_dict
 
-    def to_json(self, with_name: bool = True, indent: int = 2):
-        return json.dumps(self.to_dict(with_name=with_name), indent=indent)
+    def to_json(self, with_name: bool = True, indent: int = 2, capabilities=None):
+        return json.dumps(
+            self.to_dict(with_name=with_name, capabilities=capabilities), indent=indent
+        )
 
-    def _apply_to_neuroglancer_state(self, s):
+    def _apply_to_neuroglancer_state(self, s, capabilities=None):
         if self.name in s.layers:
             raise ValueError(
                 f"Layer {self.name} already exists in the viewer. Please use a different name."
             )
-        s.layers[self.name] = self.to_neuroglancer_layer()
+        s.layers[self.name] = self._build_neuroglancer_layer(capabilities=capabilities)
         ll = s.layers[self.name]
         ll.visible = self.visible
         ll.archived = self.archived
 
-    def _apply_to_neuroglancer(self, viewer):
+    def _apply_to_neuroglancer(self, viewer, capabilities=None):
         # Opens context or not depending on if the object is a viewer or a (presumed within-context) state
         self._check_fully_mapped()
         if isinstance(viewer, Viewer):
             with viewer.txn() as s:
-                self._apply_to_neuroglancer_state(s)
+                self._apply_to_neuroglancer_state(s, capabilities=capabilities)
         elif isinstance(viewer, viewer_state.ViewerState):
-            self._apply_to_neuroglancer_state(viewer)
+            self._apply_to_neuroglancer_state(viewer, capabilities=capabilities)
 
 
 @define
@@ -407,14 +496,41 @@ def _handle_source(
         raise ValueError("Invalid source type. Must be str or Source.")
 
 
-def _handle_annotations(annos, tag_map=None, resolution=None) -> list:
-    "Convert a multi-url source to a Source object."
+def _supports_tool_bindings(capabilities) -> bool:
+    """Whether the target understands the tool bindings the chosen encoding uses.
+
+    Legacy `tagTool_*` bindings are a Spelunker feature; the generic property tools are
+    an upstream one that arrived after bool properties did. Either way, binding a tool
+    type the viewer cannot parse is worse than binding nothing.
+    """
+    if capabilities is None:
+        return True
+    if capabilities.annotation_bool_properties:
+        return capabilities.annotation_property_tools
+    return capabilities.spelunker_tag_tools
+
+
+def _handle_annotations(annos, tags=None, resolution=None, strategy=None) -> list:
+    """Convert nglui annotations to neuroglancer annotations.
+
+    Parameters
+    ----------
+    annos : list
+        Annotations to convert. Non-nglui entries pass through untouched.
+    tags : list, optional
+        Ordered tag labels for the layer. Their order is the order of the
+        ``props`` array each annotation emits.
+    resolution : list, optional
+        Layer resolution, used to rescale annotations carrying their own.
+    strategy : TagStrategy, optional
+        Encoding used to turn an annotation's tags into its ``props`` array.
+    """
     if annos is None:
         return []
     elif len(annos) == 0:
         return []
     return [
-        anno.to_neuroglancer(tag_map=tag_map, layer_resolution=resolution)
+        anno.to_neuroglancer(tags=tags, layer_resolution=resolution, strategy=strategy)
         if issubclass(type(anno), AnnotationBase)
         else anno
         for anno in annos
@@ -443,7 +559,7 @@ def segments_to_neuroglancer(segments):
 
 
 def _handle_linked_segmentation(segmentation_layer) -> dict:
-    if segmentation_layer is None:
+    if segmentation_layer is None or segmentation_layer is False:
         return None
     elif isinstance(segmentation_layer, dict):
         return segmentation_layer
@@ -461,13 +577,21 @@ def _handle_filter_by_segmentation(
     filter: Optional[Union[list, bool, str]],
     linked_segmentation: Optional[Union[list, bool, str]],
 ):
-    linked_seg = _handle_linked_segmentation(linked_segmentation)
+    """Resolve the relationship names to filter annotations by.
+
+    ``True`` filters on every linked relationship, a string or list names them, and
+    ``False``/``None`` disables filtering.
+    """
     if filter is True:
-        return [x for x in linked_seg.keys()]
-    elif filter is False:
+        linked_seg = _handle_linked_segmentation(linked_segmentation) or {}
+        return list(linked_seg.keys())
+    elif filter is False or filter is None:
         return []
+    elif isinstance(filter, str):
+        return [filter]
     elif is_list_like(filter):
-        return linked_seg
+        return list(filter)
+    raise ValueError(f"Invalid filter_by_segmentation value: {filter!r}")
 
 
 @define
@@ -490,11 +614,11 @@ class RawLayer(Layer):
     def is_static(self):
         return True
 
-    def to_neuroglancer_layer(self):
+    def to_neuroglancer_layer(self, capabilities=None):
         return viewer_state.Layer(json_data=self.json_data)
 
-    def apply_to_neuroglancer(self, viewer):
-        return self._apply_to_neuroglancer(viewer)
+    def apply_to_neuroglancer(self, viewer, capabilities=None):
+        return self._apply_to_neuroglancer(viewer, capabilities=capabilities)
 
     def remap_sources(self, source_map: dict) -> Self:
         """
@@ -542,7 +666,7 @@ class ImageLayer(LayerWithSource):
     color : list, optional
         The color to use for the image layer. Default is None, which will use the default color.
     opacity : float, optional
-        The opacity of the image layer. Default is 1.0.
+        The opacity of the image layer. Default is None, which uses Neuroglancer's default (0.5).
     blend : str, optional
         The blending mode for the image layer. Default is None, which will use the default blend mode.
     volume_rendering_mode : str, optional
@@ -553,15 +677,23 @@ class ImageLayer(LayerWithSource):
         The number of depth samples for volume rendering. Default is None, which will use the default number of samples.
     cross_section_render_scale : float, optional
         The scale for cross-section rendering. Default is None, which will use the default scale.
-    pick: bool, optional
+    shader_controls : dict, optional
+        Values for the ``#uicontrol`` controls the shader declares, keyed by control
+        name. Unset, the default image shader's ``invlerp`` control is left to
+        Neuroglancer, which is usually the best contrast behavior; set a value only
+        to pin one, e.g. ``{"normalized": {"range": [30, 220]}}``.
+    pick : bool, optional
         Whether to allow cursor interaction with meshes and skeletons. Default is True.
+    extra : dict, optional
+        Raw Neuroglancer layer JSON merged over the layer last, for options nglui does not wrap.
     """
 
+    _neuroglancer_type = "image"
     name = field(default="img", type=str)
     source = field(factory=list, type=Union[list, Source])
     shader = field(default=None, type=Optional[str], kw_only=True, repr=False)
     color = field(default=None, type=list, kw_only=True, repr=False)
-    opacity = field(default=1.0, type=float, kw_only=True, repr=False)
+    opacity = field(default=None, type=Optional[float], kw_only=True, repr=False)
     blend = field(default=None, type=str, kw_only=True, repr=False)
     volume_rendering_mode = field(default=None, type=str, kw_only=True, repr=False)
     volume_rendering_gain = field(default=None, type=float, kw_only=True, repr=False)
@@ -571,32 +703,48 @@ class ImageLayer(LayerWithSource):
     cross_section_render_scale = field(
         default=None, type=float, kw_only=True, repr=False
     )
+    shader_controls = field(
+        default=None,
+        converter=strip_numpy_types,
+        type=Optional[dict],
+        kw_only=True,
+        repr=False,
+    )
 
     def __attrs_post_init__(self):
         self.color = parse_color(self.color)
         super().__attrs_post_init__()
 
-    def to_neuroglancer_layer(self) -> viewer_state.ImageLayer:
-        super().to_neuroglancer_layer()
-        if self.shader is None:
-            return viewer_state.ImageLayer(
-                source=source_to_neuroglancer(
-                    self.source, resolution=self.resolution, image_layer=True
-                ),
-                annotation_color=self.color,
+    def to_neuroglancer_layer(self, capabilities=None) -> viewer_state.ImageLayer:
+        super().to_neuroglancer_layer(capabilities=capabilities)
+        kwargs = dict(
+            source=source_to_neuroglancer(
+                self.source, resolution=self.resolution, image_layer=True
+            ),
+            annotation_color=self.color,
+        )
+        # Unset options are left out so Neuroglancer's own defaults apply.
+        kwargs.update(
+            drop_none(
+                dict(
+                    shader=self.shader,
+                    shader_controls=self.shader_controls,
+                    opacity=self.opacity,
+                    blend=self.blend,
+                    volume_rendering_mode=self.volume_rendering_mode,
+                    volume_rendering_gain=self.volume_rendering_gain,
+                    volume_rendering_depth_samples=self.volume_rendering_depth_samples,
+                    cross_section_render_scale=self.cross_section_render_scale,
+                )
             )
-        else:
-            return viewer_state.ImageLayer(
-                source=source_to_neuroglancer(
-                    self.source, resolution=self.resolution, image_layer=True
-                ),
-                shader=self.shader,
-                annotation_color=self.color,
-            )
+        )
+        return viewer_state.ImageLayer(**kwargs)
 
-    def apply_to_neuroglancer(self, viewer: Viewer) -> viewer_state.ImageLayer:
+    def apply_to_neuroglancer(
+        self, viewer: Viewer, capabilities=None
+    ) -> viewer_state.ImageLayer:
         "Can be a viewer or a viewer.txn()-context state"
-        self._apply_to_neuroglancer(viewer)
+        self._apply_to_neuroglancer(viewer, capabilities=capabilities)
 
     def add_from_client(
         self,
@@ -648,7 +796,8 @@ class SegmentationLayer(LayerWithSource):
     color : list, optional
         The color to use for the segments. Default is None, which will use the default color.
     hide_segment_zero : bool, optional
-        Whether to hide segment zero, which is typically treated as "no segmentation". Default is True.
+        Whether to hide segment zero, which is typically treated as "no segmentation".
+        Default is None, which uses Neuroglancer's default (True).
     selected_alpha : float, optional
         The transparency value for selected segments in the 2d views. Default is 0.2.
     not_selected_alpha : float, optional
@@ -661,11 +810,45 @@ class SegmentationLayer(LayerWithSource):
         A dictionary mapping segment IDs to colors. Default is None, which will use the default colors.
     shader : str, optional
         The shader to use for rendering the skeletons if a skeleton source is provided. Default is None, which will use the default shader.
-    pick: bool, optional
+        Equivalent to ``skeleton_rendering=SkeletonRendering(shader=...)``; set one or the other.
+    skeleton_rendering : SkeletonRendering or dict, optional
+        Skeleton shader, shader control values, render modes, and line widths.
+    shader_controls : dict, optional
+        Values for the skeleton shader's ``#uicontrol`` controls, keyed by name.
+        Equivalent to ``skeleton_rendering=SkeletonRendering(shader_controls=...)``.
+    segment_query : str, optional
+        Text in the layer's segment search box, e.g. a label prefix or ``#tag`` query
+        against segment properties.
+    saturation : float, optional
+        Saturation of the segment colors, from 0 (gray) to 1.
+    color_seed : int, optional
+        Seed for the random segment colors; change it to get a different palette.
+    segment_default_color : str or tuple, optional
+        One color for every segment without an explicit `segment_colors` entry.
+    mesh_render_scale : float, optional
+        Level-of-detail for meshes; smaller values load finer meshes. Neuroglancer's default is 10.
+    cross_section_render_scale : float, optional
+        Resolution of the 2d segmentation rendering; larger values are coarser.
+    hover_highlight : bool, optional
+        Whether to highlight the segment under the mouse.
+    base_segment_coloring : bool, optional
+        Whether to color supervoxels individually rather than by their root.
+    ignore_null_visible_set : bool, optional
+        Whether an empty visible-segment set shows nothing (True) or everything (False).
+    linked_segmentation_group : str, optional
+        Name of another segmentation layer to share segment visibility with.
+    linked_segmentation_color_group : str or bool, optional
+        Name of another segmentation layer to share segment colors with, or False to keep colors separate.
+    equivalences : list of list of int, optional
+        Groups of segment ids to treat as a single object.
+    pick : bool, optional
         Whether to allow cursor interaction with meshes and skeletons. Default is True.
+    extra : dict, optional
+        Raw Neuroglancer layer JSON merged over the layer last, for options nglui does not wrap.
 
     """
 
+    _neuroglancer_type = "segmentation"
     name = field(default="seg", type=str)
     source = field(default=None, type=Union[str, Source])
     segments = field(
@@ -675,13 +858,55 @@ class SegmentationLayer(LayerWithSource):
         repr=False,
     )
     color = field(default=None, type=list, kw_only=True, repr=False)
-    hide_segment_zero = field(default=True, type=bool, kw_only=True, repr=False)
+    hide_segment_zero = field(
+        default=None, type=Optional[bool], kw_only=True, repr=False
+    )
     selected_alpha = field(default=0.2, type=float, kw_only=True, repr=False)
     not_selected_alpha = field(default=0.0, type=float, kw_only=True, repr=False)
     alpha_3d = field(default=0.9, type=float, kw_only=True, repr=False)
     mesh_silhouette = field(default=0.0, type=float, kw_only=True, repr=False)
     segment_colors = field(default=None, type=dict, kw_only=True, repr=False)
     shader = field(default=None, type=str, kw_only=True, repr=False)
+    skeleton_rendering = field(
+        default=None,
+        type=Optional[SkeletonRendering],
+        converter=SkeletonRendering.coerce,
+        kw_only=True,
+        repr=False,
+    )
+    segment_query = field(default=None, type=Optional[str], kw_only=True, repr=False)
+    saturation = field(default=None, type=Optional[float], kw_only=True, repr=False)
+    color_seed = field(default=None, type=Optional[int], kw_only=True, repr=False)
+    segment_default_color = field(
+        default=None, converter=parse_color, kw_only=True, repr=False
+    )
+    mesh_render_scale = field(
+        default=None, type=Optional[float], kw_only=True, repr=False
+    )
+    cross_section_render_scale = field(
+        default=None, type=Optional[float], kw_only=True, repr=False
+    )
+    hover_highlight = field(default=None, type=Optional[bool], kw_only=True, repr=False)
+    base_segment_coloring = field(
+        default=None, type=Optional[bool], kw_only=True, repr=False
+    )
+    ignore_null_visible_set = field(
+        default=None, type=Optional[bool], kw_only=True, repr=False
+    )
+    linked_segmentation_group = field(
+        default=None, type=Optional[str], kw_only=True, repr=False
+    )
+    linked_segmentation_color_group = field(
+        default=None, type=Optional[Union[str, bool]], kw_only=True, repr=False
+    )
+    equivalences = field(default=None, type=Optional[list], kw_only=True, repr=False)
+    shader_controls = field(
+        default=None,
+        converter=strip_numpy_types,
+        type=Optional[dict],
+        kw_only=True,
+        repr=False,
+    )
 
     def __attrs_post_init__(self):
         super().__attrs_post_init__()
@@ -694,37 +919,72 @@ class SegmentationLayer(LayerWithSource):
             self.segments = list()
         self.color = parse_color(self.color)
 
-    def to_neuroglancer_layer(self) -> viewer_state.SegmentationLayer:
-        super().to_neuroglancer_layer()
-        if self.shader is None:
-            return viewer_state.SegmentationLayer(
-                source=source_to_neuroglancer(self.source, resolution=self.resolution),
-                visible_segments=segments_to_neuroglancer(self.segments),
-                annotation_color=self.color,
-                selected_alpha=self.selected_alpha,
-                not_selected_alpha=self.not_selected_alpha,
-                object_alpha=self.alpha_3d,
-                segment_colors=self.segment_colors,
-                mesh_silhouette_rendering=self.mesh_silhouette,
-                pick=self.pick,
+    def to_neuroglancer_layer(
+        self, capabilities=None
+    ) -> viewer_state.SegmentationLayer:
+        super().to_neuroglancer_layer(capabilities=capabilities)
+        kwargs = dict(
+            source=source_to_neuroglancer(self.source, resolution=self.resolution),
+            starred_segments=dict(segments_to_neuroglancer(self.segments)),
+            annotation_color=self.color,
+            selected_alpha=self.selected_alpha,
+            not_selected_alpha=self.not_selected_alpha,
+            object_alpha=self.alpha_3d,
+            segment_colors=self.segment_colors,
+            mesh_silhouette_rendering=self.mesh_silhouette,
+            pick=self.pick,
+        )
+        equivalences = None
+        if self.equivalences is not None:
+            equivalences = [[int(sid) for sid in group] for group in self.equivalences]
+        kwargs.update(
+            drop_none(
+                dict(
+                    skeleton_rendering=self._skeleton_rendering_json(),
+                    hide_segment_zero=self.hide_segment_zero,
+                    segment_query=self.segment_query,
+                    saturation=self.saturation,
+                    color_seed=self.color_seed,
+                    segment_default_color=self.segment_default_color,
+                    mesh_render_scale=self.mesh_render_scale,
+                    cross_section_render_scale=self.cross_section_render_scale,
+                    hover_highlight=self.hover_highlight,
+                    base_segment_coloring=self.base_segment_coloring,
+                    ignore_null_visible_set=self.ignore_null_visible_set,
+                    linked_segmentation_group=self.linked_segmentation_group,
+                    linked_segmentation_color_group=self.linked_segmentation_color_group,
+                    equivalences=equivalences,
+                )
             )
-        else:
-            return viewer_state.SegmentationLayer(
-                source=source_to_neuroglancer(self.source, resolution=self.resolution),
-                visible_segments=segments_to_neuroglancer(self.segments),
-                annotation_color=self.color,
-                selected_alpha=self.selected_alpha,
-                not_selected_alpha=self.not_selected_alpha,
-                object_alpha=self.alpha_3d,
-                segment_colors=self.segment_colors,
-                mesh_silhouette_rendering=self.mesh_silhouette,
-                skeleton_shader=self.shader,
-                pick=self.pick,
-            )
+        )
+        return viewer_state.SegmentationLayer(**kwargs)
 
-    def apply_to_neuroglancer(self, viewer) -> viewer_state.SegmentationLayer:
+    def _skeleton_rendering_json(self) -> Optional[dict]:
+        rendering = self.skeleton_rendering or SkeletonRendering()
+        if self.shader is not None:
+            if rendering.shader is not None and rendering.shader != self.shader:
+                raise ValueError(
+                    f"Segmentation layer '{self.name}' sets a skeleton shader both as "
+                    "`shader` and in `skeleton_rendering`; set only one."
+                )
+            rendering = attrs.evolve(rendering, shader=self.shader)
+        if self.shader_controls is not None:
+            if (
+                rendering.shader_controls is not None
+                and rendering.shader_controls != self.shader_controls
+            ):
+                raise ValueError(
+                    f"Segmentation layer '{self.name}' sets skeleton shader_controls "
+                    "both directly and in `skeleton_rendering`; set only one."
+                )
+            rendering = attrs.evolve(rendering, shader_controls=self.shader_controls)
+        return rendering.to_json() or None
+
+    def apply_to_neuroglancer(
+        self, viewer, capabilities=None
+    ) -> viewer_state.SegmentationLayer:
         "Can be a viewer or a viewer.txn()-context state"
-        return self._apply_to_neuroglancer(viewer)
+        return self._apply_to_neuroglancer(viewer, capabilities=capabilities)
 
     def add_from_client(
         self,
@@ -843,7 +1103,7 @@ class SegmentationLayer(LayerWithSource):
         if isinstance(data, DataMap):
             self._register_datamap(
                 key=data,
-                func=self.segments_from_dataframe,
+                func=self.add_segments_from_data,
                 segment_column=segment_column,
                 visible_column=visible_column,
                 color_column=color_column,
@@ -929,7 +1189,7 @@ class SegmentationLayer(LayerWithSource):
         if isinstance(data, DataMap):
             self._register_datamap(
                 key=data,
-                func=self.segment_properties,
+                func=self.add_segment_properties,
                 client=client,
                 id_column=id_column,
                 label_column=label_column,
@@ -945,7 +1205,9 @@ class SegmentationLayer(LayerWithSource):
                 prepend_col_name=prepend_col_name,
                 random_columns=random_columns,
                 random_column_prefix=random_column_prefix,
+                dry_run=dry_run,
             )
+            return self
         segprops = SegmentProperties.from_dataframe(
             df=data,
             id_col=id_column,
@@ -999,13 +1261,13 @@ class SegmentationLayer(LayerWithSource):
             A SegmentationLayer object with updated view options.
 
         """
-        if selected_alpha:
+        if selected_alpha is not None:
             self.selected_alpha = selected_alpha
-        if not_selected_alpha:
+        if not_selected_alpha is not None:
             self.not_selected_alpha = not_selected_alpha
-        if alpha_3d:
+        if alpha_3d is not None:
             self.alpha_3d = alpha_3d
-        if mesh_silhouette:
+        if mesh_silhouette is not None:
             self.mesh_silhouette = mesh_silhouette
         return self
 
@@ -1028,6 +1290,7 @@ class SegmentationLayer(LayerWithSource):
 
 @define
 class AnnotationLayer(LayerWithSource):
+    _neuroglancer_type = "annotation"
     name = field(default="anno", type=str)
     source = field(default=None, type=Union[str, list, Source])
     resolution = field(default=None, type=list, kw_only=True, repr=False)
@@ -1045,6 +1308,25 @@ class AnnotationLayer(LayerWithSource):
     swap_visible_segments_on_move = field(
         default=True, type=bool, kw_only=True, repr=False
     )
+    shader_controls = field(
+        default=None,
+        converter=strip_numpy_types,
+        type=Optional[dict],
+        kw_only=True,
+        repr=False,
+    )
+    active_tool = field(
+        default=None,
+        kw_only=True,
+        repr=False,
+        validator=one_of(*ANNOTATE_TOOL_TYPES, optional=True),
+    )
+    ignore_null_segment_filter = field(
+        default=None, type=Optional[bool], kw_only=True, repr=False
+    )
+    capabilities = field(default=None, kw_only=True, repr=False)
+    tag_ids = field(default=None, type=dict, kw_only=True, repr=False)
+    strict_property_ids = field(default=False, type=bool, kw_only=True, repr=False)
 
     def __attrs_post_init__(self):
         if self.source is not None:
@@ -1053,49 +1335,78 @@ class AnnotationLayer(LayerWithSource):
             self.name = "anno"
         if self.tags is None:
             self.tags = []
+        self.capabilities = parse_capabilities(self.capabilities)
 
-    def _to_neuroglancer_layer_local(self) -> viewer_state.LocalAnnotationLayer:
-        if len(self.tags) > MAX_TAG_COUNT:
-            raise ValueError(
-                f"Too many tags. Only {MAX_TAG_COUNT} distinct tags are allowed and {len(self.tags)} have been provided."
+    def _to_neuroglancer_layer_local(
+        self, capabilities=None
+    ) -> viewer_state.LocalAnnotationLayer:
+        resolved = self._resolve_capabilities(capabilities)
+        strategy = strategy_for_capabilities(resolved)
+        # A repeated tag cannot be represented under either encoding: it would mean two
+        # properties sharing an identifier, and the per-annotation value vector has one
+        # slot per distinct tag either way.
+        tags = unique_tags(self.tags)
+        if len(tags) != len(self.tags):
+            dropped = sorted({t for t in self.tags if list(self.tags).count(t) > 1})
+            warnings.warn(
+                f"Annotation layer '{self.name}' lists repeated tags {dropped}; "
+                "each is emitted once.",
+                stacklevel=2,
             )
-
-        tag_map = {t: i for i, t in enumerate(self.tags)}
-        props = make_annotation_properties(self.tags, tag_base_number=0)
-        bindings = make_bindings(props)
+        props = strategy.property_specs(
+            tags,
+            tag_ids=self.tag_ids,
+            strict_property_ids=self.strict_property_ids,
+        )
+        # Bool annotation properties and the tools that toggle them landed separately
+        # upstream, so a build cut between the two understands the properties but not
+        # the bindings. Emitting a tool type such a viewer cannot parse would cost the
+        # whole layer, so bind nothing rather than guess.
+        bindings = (
+            strategy.tool_bindings(props) if _supports_tool_bindings(resolved) else {}
+        )
         if not isinstance(self.resolution, CoordSpace):
             self.resolution = CoordSpace(resolution=self.resolution)
-        if self.shader is None:
-            return viewer_state.LocalAnnotationLayer(
-                dimensions=self.resolution.to_neuroglancer(),
-                annotation_color=self.color,
-                annotations=_handle_annotations(
-                    self.annotations, tag_map, self.resolution.resolution
-                ),
-                linked_segmentation_layer=_handle_linked_segmentation(
-                    self.linked_segmentation
-                ),
-                annotation_properties=props,
-                tool_bindings=bindings,
-                swap_visible_segments_on_move=self.swap_visible_segments_on_move,
-            )
-        else:
-            return viewer_state.LocalAnnotationLayer(
-                dimensions=self.resolution.to_neuroglancer(),
-                annotation_color=self.color,
-                annotations=_handle_annotations(
-                    self.annotations, tag_map, self.resolution.resolution
-                ),
-                linked_segmentation_layer=_handle_linked_segmentation(
-                    self.linked_segmentation
-                ),
+        kwargs = dict(
+            dimensions=self.resolution.to_neuroglancer(),
+            annotation_color=self.color,
+            annotations=_handle_annotations(
+                self.annotations, tags, self.resolution.resolution, strategy
+            ),
+            linked_segmentation_layer=_handle_linked_segmentation(
+                self.linked_segmentation
+            ),
+            annotation_properties=props,
+            tool_bindings=bindings,
+            swap_visible_segments_on_move=self.swap_visible_segments_on_move,
+        )
+        filter_by = _handle_filter_by_segmentation(
+            self.filter_by_segmentation, self.linked_segmentation
+        )
+        if filter_by:
+            kwargs["filter_by_segmentation"] = filter_by
+        kwargs.update(self._optional_kwargs())
+        return viewer_state.LocalAnnotationLayer(**kwargs)
+
+    def _optional_kwargs(self) -> dict:
+        """Options shared by local and cloud annotation layers, when set."""
+        return drop_none(
+            dict(
                 shader=self.shader,
-                annotation_properties=props,
-                tool_bindings=bindings,
-                swap_visible_segments_on_move=self.swap_visible_segments_on_move,
+                shader_controls=self.shader_controls,
+                ignore_null_segment_filter=self.ignore_null_segment_filter,
+                tool=ANNOTATE_TOOL_TYPES.get(self.active_tool),
             )
+        )
 
     def _to_neuroglancer_layer_cloud(self) -> viewer_state.AnnotationLayer:
+        if self.tags:
+            warnings.warn(
+                f"Annotation layer '{self.name}' has a cloud source, so its tags "
+                f"({list(self.tags)}) will not be included. Tags are only supported "
+                "for local annotations.",
+                stacklevel=2,
+            )
         kwargs = dict(
             source=source_to_neuroglancer(self.source),
             annotation_color=self.color,
@@ -1108,22 +1419,36 @@ class AnnotationLayer(LayerWithSource):
             ),
             swap_visible_segments_on_move=self.swap_visible_segments_on_move,
         )
-        if self.shader is not None:
-            kwargs["shader"] = self.shader
+        kwargs.update(self._optional_kwargs())
         return viewer_state.AnnotationLayer(**kwargs)
+
+    def _resolve_capabilities(self, capabilities=None):
+        """Pick the capabilities to encode against.
+
+        A layer-level setting wins over whatever the enclosing state resolved, which
+        in turn wins over the module default. Nothing is stored: the same layer can be
+        serialized against two different deployments.
+        """
+        if self.capabilities is not None:
+            return self.capabilities
+        if capabilities is not None:
+            return capabilities
+        return get_default_capabilities()
 
     def to_neuroglancer_layer(
         self,
+        capabilities=None,
     ) -> Union[viewer_state.AnnotationLayer, viewer_state.LocalAnnotationLayer]:
-        super().to_neuroglancer_layer()
+        super().to_neuroglancer_layer(capabilities=capabilities)
         if self.source is None:
-            return self._to_neuroglancer_layer_local()
+            return self._to_neuroglancer_layer_local(capabilities=capabilities)
         else:
             return self._to_neuroglancer_layer_cloud()
 
     def apply_to_neuroglancer(
         self,
         viewer,
+        capabilities=None,
     ):
         "Can be a viewer or a viewer.txn()-context state"
         if self.source is None:
@@ -1171,7 +1496,7 @@ class AnnotationLayer(LayerWithSource):
                             scale,
                         )[0].points[0]
                     viewer.position = new_position
-        self._apply_to_neuroglancer(viewer)
+        self._apply_to_neuroglancer(viewer, capabilities=capabilities)
 
     def set_linked_segmentation(
         self,
@@ -1241,31 +1566,34 @@ class AnnotationLayer(LayerWithSource):
         else:
             descriptions = [None] * n_points
 
-        # Handle tags for annotations
+        # Handle tags for annotations. Missing values are skipped rather than becoming
+        # a tag: a column of cell types with gaps is ordinary, not an error.
         tag_list = [[] for _ in range(n_points)]
-        if tag_column is not None:
-            if isinstance(tag_column, str):
-                for ii, t in enumerate(df[tag_column].values):
-                    tag_list[ii].extend([t])
-            else:
-                for ii, t in enumerate(tag_column):
-                    tag_list[ii].extend([t])
-        if tag_bools is not None:
-            for tag_ in tag_bools:
-                row_to_add = np.arange(n_points)[df[tag_]]
-                for i in row_to_add:
-                    tag_list[i].extend([tag_])
-
-        # Update annotation layer tag list with new unique values
         all_tags = []
         if tag_column is not None:
-            if isinstance(tag_column, str):
-                all_tags.extend(df[tag_column].unique().tolist())
-            else:
-                all_tags.extend(np.unique(tag_column).tolist())
+            values = (
+                df[tag_column].values
+                if isinstance(tag_column, str)
+                else list(tag_column)
+            )
+            for ii, t in enumerate(values):
+                if ii >= n_points or is_missing_value(t):
+                    continue
+                # Annotations coerce their own tags to str (`list_of_strings`), so the
+                # layer vocabulary has to match or a non-string tag never matches the
+                # annotation carrying it, and every value silently reads as unset.
+                tag_list[ii].append(str(t))
+                all_tags.append(str(t))
         if tag_bools is not None:
+            for tag_ in tag_bools:
+                for i in np.flatnonzero(truthy_mask(df[tag_], n_points)):
+                    tag_list[i].append(tag_)
             all_tags.extend(tag_bools)
-        self.tags.extend(sorted(set([t for t in all_tags if t not in self.tags])))
+
+        # Grow the layer's ordered tag vocabulary with any newly seen values. Sorting
+        # by str keeps a mixed-type column (say ints beside strings) from raising.
+        new_tags = {t for t in all_tags if t not in self.tags}
+        self.tags.extend(sorted(new_tags, key=str))
 
         return segments, descriptions, tag_list
 
@@ -1856,7 +2184,12 @@ class AnnotationLayer(LayerWithSource):
 
     @property
     def tag_map(self) -> dict:
-        return {tag: f"tagTool_{ii}" for ii, tag in enumerate(self.tags)}
+        """Map each tag to its index in the layer's annotation property list.
+
+        The index is positional and contractual: an annotation's ``props`` array
+        is read by Neuroglancer against ``annotationProperties`` in this order.
+        """
+        return {tag: ii for ii, tag in enumerate(self.tags)}
 
     def add_shader(self, shader: str) -> Self:
         """Add a shader to the layer.
