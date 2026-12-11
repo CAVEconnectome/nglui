@@ -26,6 +26,12 @@ pip install nglui
 
 However, note that cloud-volume is required for some features such as uploading skeletons and getting information about sources during state generation.
 
+To write precomputed annotations with `nglui.precomputed`, add the `precomputed` extra, which installs [tensorstore](https://google.github.io/tensorstore/):
+
+``` bash
+pip install nglui[full,precomputed]
+```
+
 ## Quick Usage
 
 ### Building a Neuroglancer state directly
