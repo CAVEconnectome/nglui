@@ -447,15 +447,12 @@ class _PrecomputedAnnotationWriter:
 
         # Always use sharding when beneficial
         by_id_sharding = choose_output_spec(n, total_ann_bytes)
+        # Each relationship entry is uint64 count + fixed blocks + uint64 ids, so
+        # its size follows from the counts without encoding it twice.
+        entry_size = fixed_blocks.dtype.itemsize + 8
         for rel_name, inv in inverted_rels.items():
-            rel_total = sum(
-                len(
-                    encode_multiple_annotations(
-                        fixed_blocks[np.array(idx)], ids[np.array(idx)]
-                    )
-                )
-                for idx in inv.values()
-            )
+            n_refs = sum(len(idx) for idx in inv.values())
+            rel_total = 8 * len(inv) + entry_size * n_refs
             rel_shard = choose_output_spec(len(inv), rel_total)
             if rel_shard is not None:
                 relationship_shardings[rel_name] = rel_shard

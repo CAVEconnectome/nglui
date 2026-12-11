@@ -84,7 +84,9 @@ def build_info(
         "dimensions": coordinate_space.to_json(),
         "lower_bound": [float(x) for x in lower_bound],
         "upper_bound": [float(x) for x in upper_bound],
-        "annotation_type": annotation_type,
+        # The spec spells types in upper case. Neuroglancer accepts either case,
+        # but other readers (e.g. cloud-volume) only accept the spec's spelling.
+        "annotation_type": annotation_type.upper(),
         "properties": [p.to_json() for p in properties],
         "relationships": [],
         "by_id": {"key": "by_id"},

@@ -116,8 +116,31 @@ def encode_fixed_blocks(
     arr = np.zeros(n, dtype=dtype)
     arr["geometry"] = coordinates
     for name, values in properties.items():
+        _check_integer_range(name, values, dtype[name])
         arr[name] = values
     return arr
+
+
+def _check_integer_range(name: str, values, target: np.dtype) -> None:
+    """Raise if integer values would wrap when stored in an integer property.
+
+    Neuroglancer properties are at most 32 bits wide, and numpy wraps
+    out-of-range integers silently on assignment, so a 64-bit column of large
+    values (such as root IDs) would otherwise be corrupted without an error.
+    """
+    target = target.base
+    values = np.asarray(values)
+    if target.kind not in "iu" or values.size == 0 or values.dtype.kind not in "iu":
+        return
+    info = np.iinfo(target)
+    lo, hi = values.min(), values.max()
+    if lo < info.min or hi > info.max:
+        raise ValueError(
+            f"Property '{name}' has values from {lo} to {hi}, which do not fit in "
+            f"{target.name} (range {info.min} to {info.max}). Neuroglancer "
+            "properties are at most 32 bits, so store IDs as a relationship "
+            "instead, or rescale the values."
+        )
 
 
 def encode_by_id_entry(

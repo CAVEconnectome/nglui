@@ -2,6 +2,12 @@
 
 This project attempts to follow [Semantic Versioning](https://semver.org) and uses [Keep-a-Changelog formatting](https://keepachangelog.com/en/1.0.0/). But I make mistakes sometimes.
 
+## [Unreleased]
+
+### Added
+
+- **Precomputed**: New `nglui.precomputed` module writes DataFrames as Neuroglancer precomputed annotations to local or cloud storage: `PointAnnotationWriter`, `LineAnnotationWriter`, `BoundingBoxAnnotationWriter`, and `EllipsoidAnnotationWriter`. Columns become typed properties (strings, categoricals, and booleans become enums) and relationships, such as synapse partner root IDs, for showing only the annotations of selected segments. The by-ID and relationship indexes are sharded, and a multi-scale spatial index lets Neuroglancer browse large collections. Requires `tensorstore`: `pip install 'nglui[precomputed]'`.
+
 ## [4.10.0] - 2026-12-10
 
 ### Added

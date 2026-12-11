@@ -257,6 +257,27 @@ class TestSharding:
         assert "hash" in j
         assert "shard_bits" in j
 
+    def test_default_hash_is_murmur_without_preshift(self):
+        spec = choose_output_spec(100_000, 10_000_000)
+        assert spec.hash == "murmurhash3_x86_128"
+        assert spec.preshift_bits == 0
+
+    def test_identity_hash_keeps_preshift(self):
+        spec = choose_output_spec(100_000, 10_000_000, hashtype="identity")
+        assert spec.hash == "identity"
+        assert spec.preshift_bits > 0
+
+    def test_multiple_annotation_size_formula(self):
+        # The writer sizes relationship indexes from counts alone, relying on
+        # this layout: uint64 count + fixed blocks + uint64 ids.
+        dtype = build_dtype(
+            "point", 3, [AnnotationPropertySpec(id="score", type="uint8")]
+        )
+        for n in [1, 7, 50]:
+            blocks = np.zeros(n, dtype=dtype)
+            encoded = encode_multiple_annotations(blocks, np.arange(n, dtype=np.uint64))
+            assert len(encoded) == 8 + n * (dtype.itemsize + 8)
+
 
 # ── Low-Level Writer Tests ──────────────────────────────────────────
 
@@ -275,7 +296,7 @@ class TestPrecomputedAnnotationWriter:
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
             assert info["@type"] == "neuroglancer_annotations_v1"
-            assert info["annotation_type"] == "point"
+            assert info["annotation_type"] == "POINT"
             assert len(info["lower_bound"]) == 3
             assert len(info["upper_bound"]) == 3
 
@@ -424,7 +445,7 @@ class TestPointAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "point"
+            assert info["annotation_type"] == "POINT"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_write_array_column(self, coordinate_space_3d, sample_df_array_col):
@@ -437,7 +458,7 @@ class TestPointAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "point"
+            assert info["annotation_type"] == "POINT"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_write_with_properties(self, coordinate_space_3d, sample_df):
@@ -546,7 +567,7 @@ class TestPointAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "point"
+            assert info["annotation_type"] == "POINT"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_bounds_match_data(self, coordinate_space_3d, sample_points):
@@ -650,7 +671,7 @@ class TestLineAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "line"
+            assert info["annotation_type"] == "LINE"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_write_prefix_expansion(self, coordinate_space_3d, sample_two_point_df):
@@ -664,7 +685,7 @@ class TestLineAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "line"
+            assert info["annotation_type"] == "LINE"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_write_array_columns(self, coordinate_space_3d, sample_two_point_array_df):
@@ -678,7 +699,7 @@ class TestLineAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "line"
+            assert info["annotation_type"] == "LINE"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_write_with_properties(self, coordinate_space_3d, sample_two_point_df):
@@ -734,7 +755,7 @@ class TestBoundingBoxAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "axis_aligned_bounding_box"
+            assert info["annotation_type"] == "AXIS_ALIGNED_BOUNDING_BOX"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_write_array_columns(self, coordinate_space_3d, sample_two_point_array_df):
@@ -748,7 +769,7 @@ class TestBoundingBoxAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "axis_aligned_bounding_box"
+            assert info["annotation_type"] == "AXIS_ALIGNED_BOUNDING_BOX"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_write_with_properties(self, coordinate_space_3d, sample_two_point_df):
@@ -788,7 +809,7 @@ class TestEllipsoidAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "ellipsoid"
+            assert info["annotation_type"] == "ELLIPSOID"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_write_prefix_expansion(self, coordinate_space_3d, sample_ellipsoid_df):
@@ -802,7 +823,7 @@ class TestEllipsoidAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "ellipsoid"
+            assert info["annotation_type"] == "ELLIPSOID"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_write_array_columns(self, coordinate_space_3d):
@@ -823,7 +844,7 @@ class TestEllipsoidAnnotationWriter:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "ellipsoid"
+            assert info["annotation_type"] == "ELLIPSOID"
             assert len(os.listdir(os.path.join(tmpdir, "by_id"))) >= 1
 
     def test_write_with_properties(self, coordinate_space_3d, sample_ellipsoid_df):
@@ -866,9 +887,9 @@ class TestTwoPositionSpatialAssignment:
 
         # Annotation 0 should appear in every cell from (0,0,0) to (2,2,2)
         cells_with_ann = [cell for cell, idxs in assignments.items() if 0 in idxs]
-        assert len(cells_with_ann) == 27, (
-            f"Expected 27 cells (3x3x3 AABB), got {len(cells_with_ann)}: {cells_with_ann}"
-        )
+        assert (
+            len(cells_with_ann) == 27
+        ), f"Expected 27 cells (3x3x3 AABB), got {len(cells_with_ann)}: {cells_with_ann}"
 
     def test_compute_chunk_assignments_bbox_spans_cells(self):
         """Same for bounding box geometry."""
@@ -911,7 +932,7 @@ class TestTwoPositionSpatialAssignment:
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
 
-            assert info["annotation_type"] == "line"
+            assert info["annotation_type"] == "LINE"
 
             # Count total annotation slots across all spatial chunks;
             # for lines spanning cells the total should exceed n
@@ -924,9 +945,9 @@ class TestTwoPositionSpatialAssignment:
                     count = struct.unpack_from("<Q", data, 0)[0]
                     total += count
 
-            assert total >= n, (
-                f"Expected total slots >= {n} (multi-cell spanning), got {total}"
-            )
+            assert (
+                total >= n
+            ), f"Expected total slots >= {n} (multi-cell spanning), got {total}"
 
     def test_bbox_writer_multi_cell_integration(self, coordinate_space_3d):
         """Bounding boxes spanning multiple cells should appear in multiple
@@ -957,7 +978,7 @@ class TestTwoPositionSpatialAssignment:
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
 
-            assert info["annotation_type"] == "axis_aligned_bounding_box"
+            assert info["annotation_type"] == "AXIS_ALIGNED_BOUNDING_BOX"
 
             total = 0
             for level_info in info["spatial"]:
@@ -1004,7 +1025,7 @@ class TestSourceResolution:
 
             with open(os.path.join(tmpdir, "info")) as f:
                 info = json.load(f)
-            assert info["annotation_type"] == "point"
+            assert info["annotation_type"] == "POINT"
 
     def test_no_source_raises(self):
         """Must provide at least one source of coordinate space."""
@@ -1272,9 +1293,9 @@ class TestMultiscaleAssignments:
         for (level_idx, cell), indices in assignment.level_chunks.items():
             if level_idx == 0:
                 # Probabilistic: allow 2x margin
-                assert len(indices) <= limit * 2, (
-                    f"Coarse chunk {cell} has {len(indices)} > {limit * 2}"
-                )
+                assert (
+                    len(indices) <= limit * 2
+                ), f"Coarse chunk {cell} has {len(indices)} > {limit * 2}"
 
     def test_deterministic_with_seed(self):
         """Same seed should produce identical assignments."""
@@ -1580,9 +1601,9 @@ class TestIsotropicHierarchy:
         for level in h.levels_:
             gs = level.grid_shape
             # All dimensions should be equal (or within 1 due to rounding)
-            assert gs.max() - gs.min() <= 1, (
-                f"Expected uniform grid for isotropic data, got {gs}"
-            )
+            assert (
+                gs.max() - gs.min() <= 1
+            ), f"Expected uniform grid for isotropic data, got {gs}"
 
     def test_anisotropic_data_selective_subdivision(self):
         """Anisotropic extents should halve larger dimensions first."""
@@ -1601,9 +1622,9 @@ class TestIsotropicHierarchy:
         if len(h.levels_) > 2:
             level1 = h.levels_[1]
             # x and y should be subdivided before z
-            assert level1.grid_shape[2] <= level1.grid_shape[0], (
-                f"Expected z not subdivided before x/y: {level1.grid_shape}"
-            )
+            assert (
+                level1.grid_shape[2] <= level1.grid_shape[0]
+            ), f"Expected z not subdivided before x/y: {level1.grid_shape}"
 
     def test_chunk_size_divisibility(self):
         """Adjacent levels must have chunk_size that evenly divides."""
@@ -1733,3 +1754,93 @@ class TestExistenceCheck:
             )
             with pytest.raises(FileExistsError, match="already contains"):
                 writer.write(sample_df, tmpdir)
+
+
+# Root-ID-sized keys: large and sparse, as in real segmentations.
+ROOT_IDS = np.array(
+    [864691135000000001, 864691135123456789, 864691136987654321, 864691137000000077],
+    dtype=np.uint64,
+)
+
+
+def _read_sharded(tmpdir, info_entry, key):
+    """Read one key from a sharded index the way Neuroglancer would."""
+    import tensorstore as ts
+
+    store = ts.KvStore.open(
+        {
+            "driver": "neuroglancer_uint64_sharded",
+            "metadata": info_entry["sharding"],
+            "base": f"file://{tmpdir}/{info_entry['key']}",
+        }
+    ).result()
+    return store[np.asarray(key, dtype=">u8").tobytes()]
+
+
+class TestSpecCompliance:
+    def _write(self, tmpdir, coordinate_space, df, **kwargs):
+        writer = PointAnnotationWriter(
+            coordinate_space=coordinate_space,
+            point_column=["pt_x", "pt_y", "pt_z"],
+            **kwargs,
+        )
+        writer.write(df, tmpdir)
+        with open(os.path.join(tmpdir, "info")) as f:
+            return json.load(f)
+
+    def test_relationship_index_round_trips_sparse_root_ids(
+        self, coordinate_space_3d, sample_df
+    ):
+        df = sample_df.copy()
+        df["root_id"] = ROOT_IDS[np.arange(len(df)) % len(ROOT_IDS)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            info = self._write(
+                tmpdir, coordinate_space_3d, df, relationship_columns="root_id"
+            )
+            rel = info["relationships"][0]
+            assert rel["sharding"]["hash"] == "murmurhash3_x86_128"
+            itemsize = 12  # three float32 coordinates, no properties
+            for root_id in ROOT_IDS:
+                data = _read_sharded(tmpdir, rel, root_id)
+                (count,) = struct.unpack("<Q", data[:8])
+                ids = np.frombuffer(data[8 + count * itemsize :], dtype="<u8")
+                expected = df.index[df.root_id == root_id].to_numpy(np.uint64)
+                assert count == len(expected)
+                assert set(ids.tolist()) == set(expected.tolist())
+
+    def test_by_id_round_trips(self, coordinate_space_3d, sample_df):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            info = self._write(tmpdir, coordinate_space_3d, sample_df)
+            for i in [0, 37, 99]:
+                data = _read_sharded(tmpdir, info["by_id"], i)
+                xyz = np.frombuffer(data[:12], dtype="<f4")
+                expected = sample_df.loc[i, ["pt_x", "pt_y", "pt_z"]].to_numpy()
+                np.testing.assert_allclose(xyz, expected.astype(np.float32))
+
+    def test_int64_property_in_range_is_written(self, coordinate_space_3d, sample_df):
+        df = sample_df.copy()
+        df["count"] = np.arange(len(df), dtype=np.int64)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            info = self._write(
+                tmpdir, coordinate_space_3d, df, property_columns="count"
+            )
+            assert info["properties"][0]["type"] == "int32"
+            data = _read_sharded(tmpdir, info["by_id"], 42)
+            assert np.frombuffer(data[12:16], dtype="<i4")[0] == 42
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            pytest.param(ROOT_IDS, id="uint64-root-ids"),
+            pytest.param(ROOT_IDS.astype(np.int64), id="int64-root-ids"),
+            pytest.param(np.array([-(2**40), 0, 1, 2], dtype=np.int64), id="negative"),
+        ],
+    )
+    def test_integer_property_out_of_range_raises(
+        self, coordinate_space_3d, sample_df, values
+    ):
+        df = sample_df.copy()
+        df["big"] = values[np.arange(len(df)) % len(values)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with pytest.raises(ValueError, match="Property 'big'.*do not fit"):
+                self._write(tmpdir, coordinate_space_3d, df, property_columns="big")

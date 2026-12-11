@@ -36,7 +36,7 @@ class ShardSpec(NamedTuple):
 def choose_output_spec(
     total_count: int,
     total_bytes: int,
-    hashtype: Literal["murmurhash3_x86_128", "identity"] = "identity",
+    hashtype: Literal["murmurhash3_x86_128", "identity"] = "murmurhash3_x86_128",
     gzip_compress: bool = True,
 ) -> Optional[ShardSpec]:
     """Compute sharding parameters from annotation count and data size.
@@ -50,7 +50,8 @@ def choose_output_spec(
     total_bytes : int
         Total bytes of encoded data.
     hashtype : str
-        Hash function for shard assignment.
+        Hash function for shard assignment. The default, murmurhash, spreads
+        sparse IDs such as root IDs evenly across shards and minishards.
     gzip_compress : bool
         Whether to use gzip compression for data and index.
 
@@ -69,9 +70,12 @@ def choose_output_spec(
     while (total_bytes >> shard_bits) > SHARD_TARGET_SIZE:
         shard_bits += 1
 
+    # Preshifting keeps runs of consecutive IDs together, which only helps an
+    # identity hash over dense IDs. Hashed keys need no preshift.
     preshift_bits = 0
-    while MINISHARD_TARGET_COUNT >> preshift_bits:
-        preshift_bits += 1
+    if hashtype == "identity":
+        while MINISHARD_TARGET_COUNT >> preshift_bits:
+            preshift_bits += 1
 
     minishard_bits = total_minishard_bits - min(total_minishard_bits, shard_bits)
 
