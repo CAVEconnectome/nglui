@@ -162,6 +162,27 @@ def _convert_arrow_column(series: pd.Series) -> np.ndarray:
     return series.to_numpy()
 
 
+def _check_data_resolution(
+    data_resolution: Optional[Union[float, Sequence[float]]], rank: int
+) -> Optional[np.ndarray]:
+    """Validate the nm-per-unit size of the input coordinates, if given."""
+    if data_resolution is None:
+        return None
+    res = np.asarray(data_resolution, dtype=np.float64)
+    if res.ndim == 0:
+        res = np.full(rank, float(res))
+    if res.shape != (rank,):
+        raise ValueError(
+            f"data_resolution must have {rank} values (one per axis), "
+            f"got {list(np.atleast_1d(res))}."
+        )
+    if not np.all(np.isfinite(res) & (res > 0)):
+        raise ValueError(
+            f"data_resolution values must be positive, got {res.tolist()}."
+        )
+    return res
+
+
 class _AnnotationWriter:
     """Private base class for DataFrame-to-precomputed annotation writers.
 
@@ -183,8 +204,9 @@ class _AnnotationWriter:
         Explicit neuroglancer coordinate space.
     resolution : sequence of float, optional
         Explicit resolution per axis.
-    data_resolution : sequence of float, optional
-        Resolution of the input coordinate data for rescaling.
+    data_resolution : float or sequence of float, optional
+        Size in nm of one unit of the input coordinates, per axis. Defaults
+        to the coordinate space resolution (no rescaling).
     property_columns : str or list of str, optional
         Column name(s) to include as annotation properties.
     relationship_columns : str or list of str, optional
@@ -204,7 +226,7 @@ class _AnnotationWriter:
         segmentation_source=None,
         coordinate_space: Optional[CoordinateSpace] = None,
         resolution: Optional[Sequence[float]] = None,
-        data_resolution: Optional[Sequence[float]] = None,
+        data_resolution: Optional[Union[float, Sequence[float]]] = None,
         property_columns: Optional[Union[str, list[str]]] = None,
         relationship_columns: Optional[Union[str, list[str]]] = None,
         id_column: Optional[str] = None,
@@ -229,7 +251,9 @@ class _AnnotationWriter:
         else:
             self.relationship_columns = relationship_columns or []
         self.id_column = id_column
-        self.data_resolution = data_resolution
+        self.data_resolution = _check_data_resolution(
+            data_resolution, self.coordinate_space.rank
+        )
 
         # Resolve spatial hierarchy from convenience params
         rank = self.coordinate_space.rank
@@ -385,10 +409,13 @@ class PointAnnotationWriter(_AnnotationWriter):
         Not to be confused with ``data_resolution``, which specifies the
         resolution of the input data. Mutually exclusive with
         ``segmentation_source`` and ``coordinate_space``.
-    data_resolution : sequence of float, optional
-        Resolution of the input coordinate data (e.g., ``[4, 4, 40]``).
-        If provided, coordinates are rescaled from ``data_resolution``
-        into the ``coordinate_space`` resolution before writing.
+    data_resolution : float or sequence of float, optional
+        Size in nm of one unit of the input coordinates, per axis, when it
+        differs from the target resolution: e.g. ``[1, 1, 1]`` for positions
+        in nm written to an ``[8, 8, 40]`` layer. A single number applies to
+        every axis. Coordinates are rescaled from ``data_resolution`` into
+        the ``coordinate_space`` resolution before writing. Defaults to the
+        target resolution, so input positions are taken to be in its units.
     property_columns : str or list of str, optional
         Column name(s) to include as annotation properties.
     relationship_columns : str or list of str, optional
@@ -425,7 +452,7 @@ class PointAnnotationWriter(_AnnotationWriter):
         segmentation_source=None,
         coordinate_space: Optional[CoordinateSpace] = None,
         resolution: Optional[Sequence[float]] = None,
-        data_resolution: Optional[Sequence[float]] = None,
+        data_resolution: Optional[Union[float, Sequence[float]]] = None,
         point_column: Optional[Union[str, list[str]]] = None,
         property_columns: Optional[Union[str, list[str]]] = None,
         relationship_columns: Optional[Union[str, list[str]]] = None,
@@ -489,10 +516,13 @@ class LineAnnotationWriter(_AnnotationWriter):
         Not to be confused with ``data_resolution``, which specifies the
         resolution of the input data. Mutually exclusive with
         ``segmentation_source`` and ``coordinate_space``.
-    data_resolution : sequence of float, optional
-        Resolution of the input coordinate data (e.g., ``[4, 4, 40]``).
-        If provided, coordinates are rescaled from ``data_resolution``
-        into the ``coordinate_space`` resolution before writing.
+    data_resolution : float or sequence of float, optional
+        Size in nm of one unit of the input coordinates, per axis, when it
+        differs from the target resolution: e.g. ``[1, 1, 1]`` for positions
+        in nm written to an ``[8, 8, 40]`` layer. A single number applies to
+        every axis. Coordinates are rescaled from ``data_resolution`` into
+        the ``coordinate_space`` resolution before writing. Defaults to the
+        target resolution, so input positions are taken to be in its units.
     property_columns : str or list of str, optional
         Column name(s) to include as annotation properties.
     relationship_columns : str or list of str, optional
@@ -529,7 +559,7 @@ class LineAnnotationWriter(_AnnotationWriter):
         segmentation_source=None,
         coordinate_space: Optional[CoordinateSpace] = None,
         resolution: Optional[Sequence[float]] = None,
-        data_resolution: Optional[Sequence[float]] = None,
+        data_resolution: Optional[Union[float, Sequence[float]]] = None,
         point_a_column: Optional[Union[str, list[str]]] = None,
         point_b_column: Optional[Union[str, list[str]]] = None,
         property_columns: Optional[list[str]] = None,
@@ -597,10 +627,13 @@ class BoundingBoxAnnotationWriter(_AnnotationWriter):
         Not to be confused with ``data_resolution``, which specifies the
         resolution of the input data. Mutually exclusive with
         ``segmentation_source`` and ``coordinate_space``.
-    data_resolution : sequence of float, optional
-        Resolution of the input coordinate data (e.g., ``[4, 4, 40]``).
-        If provided, coordinates are rescaled from ``data_resolution``
-        into the ``coordinate_space`` resolution before writing.
+    data_resolution : float or sequence of float, optional
+        Size in nm of one unit of the input coordinates, per axis, when it
+        differs from the target resolution: e.g. ``[1, 1, 1]`` for positions
+        in nm written to an ``[8, 8, 40]`` layer. A single number applies to
+        every axis. Coordinates are rescaled from ``data_resolution`` into
+        the ``coordinate_space`` resolution before writing. Defaults to the
+        target resolution, so input positions are taken to be in its units.
     property_columns : str or list of str, optional
         Column name(s) to include as annotation properties.
     relationship_columns : str or list of str, optional
@@ -637,7 +670,7 @@ class BoundingBoxAnnotationWriter(_AnnotationWriter):
         segmentation_source=None,
         coordinate_space: Optional[CoordinateSpace] = None,
         resolution: Optional[Sequence[float]] = None,
-        data_resolution: Optional[Sequence[float]] = None,
+        data_resolution: Optional[Union[float, Sequence[float]]] = None,
         point_a_column: Optional[Union[str, list[str]]] = None,
         point_b_column: Optional[Union[str, list[str]]] = None,
         property_columns: Optional[list[str]] = None,
@@ -705,10 +738,13 @@ class EllipsoidAnnotationWriter(_AnnotationWriter):
         Not to be confused with ``data_resolution``, which specifies the
         resolution of the input data. Mutually exclusive with
         ``segmentation_source`` and ``coordinate_space``.
-    data_resolution : sequence of float, optional
-        Resolution of the input coordinate data (e.g., ``[4, 4, 40]``).
-        If provided, coordinates are rescaled from ``data_resolution``
-        into the ``coordinate_space`` resolution before writing.
+    data_resolution : float or sequence of float, optional
+        Size in nm of one unit of the input coordinates, per axis, when it
+        differs from the target resolution: e.g. ``[1, 1, 1]`` for positions
+        in nm written to an ``[8, 8, 40]`` layer. A single number applies to
+        every axis. Coordinates are rescaled from ``data_resolution`` into
+        the ``coordinate_space`` resolution before writing. Defaults to the
+        target resolution, so input positions are taken to be in its units.
     property_columns : str or list of str, optional
         Column name(s) to include as annotation properties.
     relationship_columns : str or list of str, optional
@@ -745,7 +781,7 @@ class EllipsoidAnnotationWriter(_AnnotationWriter):
         segmentation_source=None,
         coordinate_space: Optional[CoordinateSpace] = None,
         resolution: Optional[Sequence[float]] = None,
-        data_resolution: Optional[Sequence[float]] = None,
+        data_resolution: Optional[Union[float, Sequence[float]]] = None,
         center_column: Optional[Union[str, list[str]]] = None,
         radii_column: Optional[Union[str, list[str]]] = None,
         property_columns: Optional[Union[str, list[str]]] = None,

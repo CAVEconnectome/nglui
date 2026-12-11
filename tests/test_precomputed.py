@@ -1844,3 +1844,55 @@ class TestSpecCompliance:
         with tempfile.TemporaryDirectory() as tmpdir:
             with pytest.raises(ValueError, match="Property 'big'.*do not fit"):
                 self._write(tmpdir, coordinate_space_3d, df, property_columns="big")
+
+
+class TestDataResolution:
+    def _df(self):
+        df = pd.DataFrame({"x": [4.0, 8.0], "y": [4.0, 8.0], "z": [40.0, 80.0]})
+        df.index = np.arange(2, dtype=np.uint64)
+        return df
+
+    def test_defaults_to_layer_resolution(self):
+        """Without data_resolution, positions are in the layer's units."""
+        cs = CoordinateSpace(names=["x", "y", "z"], scales=[4, 4, 40], units="nm")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            w = PointAnnotationWriter(coordinate_space=cs, point_column=["x", "y", "z"])
+            assert w.data_resolution is None
+            w.write(self._df(), tmpdir)
+            with open(os.path.join(tmpdir, "info")) as f:
+                info = json.load(f)
+            assert np.all(np.array(info["upper_bound"]) < [9, 9, 81])
+            assert np.all(np.array(info["upper_bound"]) >= [8, 8, 80])
+
+    @pytest.mark.parametrize("bad", [[1, 1], [1, 0, 1], [1, -4, 40], [np.nan, 1, 1]])
+    def test_invalid(self, coordinate_space_3d, bad):
+        with pytest.raises(ValueError, match="data_resolution"):
+            PointAnnotationWriter(
+                coordinate_space=coordinate_space_3d,
+                point_column=["x", "y", "z"],
+                data_resolution=bad,
+            )
+
+    def test_scalar_broadcasts(self, coordinate_space_3d):
+        w = PointAnnotationWriter(
+            coordinate_space=coordinate_space_3d,
+            point_column=["x", "y", "z"],
+            data_resolution=1,
+        )
+        np.testing.assert_array_equal(w.data_resolution, [1, 1, 1])
+
+    def test_voxels_rescaled_to_layer(self):
+        """Voxel positions at [4, 4, 40] nm land on nm positions in a 1 nm space."""
+        cs = CoordinateSpace(names=["x", "y", "z"], scales=[1, 1, 1], units="nm")
+        df = pd.DataFrame({"x": [1.0, 2.0], "y": [1.0, 2.0], "z": [1.0, 2.0]})
+        df.index = np.arange(2, dtype=np.uint64)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            PointAnnotationWriter(
+                coordinate_space=cs,
+                point_column=["x", "y", "z"],
+                data_resolution=[4, 4, 40],
+            ).write(df, tmpdir)
+            with open(os.path.join(tmpdir, "info")) as f:
+                info = json.load(f)
+            assert np.all(np.array(info["lower_bound"]) <= [4, 4, 40])
+            assert np.all(np.array(info["upper_bound"]) >= [8, 8, 80])
