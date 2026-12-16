@@ -14,13 +14,19 @@ def _is_spelunker_state(state) -> bool:
     return "dimensions" in state.keys()
 
 
-def _data_resolution(state, layer=None) -> Tuple[float, float, float]:
+def _data_resolution(
+    state: dict, layer: Optional[str] = None
+) -> Tuple[float, float, float]:
     """Get the data resolution from the state"""
     if _is_spelunker_state(state):
         if layer is None:
             raise ValueError("Layer must be specified for spelunker state")
         l = get_layer(state, layer)
-        dims = l["source"]["transform"]["outputDimensions"]
+        transform = l["source"]["transform"]
+        # Stored annotations are in the source coordinate space, before the viewer transform.
+        dims = transform.get("inputDimensions")
+        if not dims or not {"x", "y", "z"}.issubset(dims):
+            dims = transform["outputDimensions"]
         # parse_unit returns in meters always
         dim_x = parse_unit(*dims["x"])[0] * 10**9
         dim_y = parse_unit(*dims["y"])[0] * 10**9

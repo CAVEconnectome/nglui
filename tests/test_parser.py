@@ -58,6 +58,38 @@ def test_dataframe(test_state):
     assert np.all(df["ChC"])
 
 
+@pytest.mark.parametrize("input_axes", ["xyz", "ijk", "xy", ""])
+def test_annotation_dataframe_uses_source_resolution(input_axes: str) -> None:
+    viewer = {"x": [4, "nm"], "y": [4, "nm"], "z": [40, "nm"]}
+    transform = {"outputDimensions": viewer}
+    if input_axes:
+        transform["inputDimensions"] = {
+            axis: [size, "nm"] for axis, size in zip(input_axes, (8, 8, 40))
+        }
+    state = {
+        "dimensions": viewer,
+        "layers": [
+            {
+                "name": "points",
+                "type": "annotation",
+                "source": {"transform": transform},
+                "annotations": [{"type": "point", "point": [10, 20, 3], "id": "a"}],
+            }
+        ],
+    }
+    use_input = input_axes == "xyz"
+    expected = (8, 8, 40) if use_input else (4, 4, 40)
+    assert parser.base._data_resolution(state, "points") == expected
+
+    parsed = parser.StateParser(state)
+    df = parsed.annotation_dataframe(point_resolution=[4, 4, 40])
+    assert df.iloc[0]["point"] == ([20, 40, 3] if use_input else [10, 20, 3])
+    if use_input:
+        original = parsed.annotation_dataframe(point_resolution=[8, 8, 40])
+        assert original.iloc[0]["point"] == [10, 20, 3]
+    assert parsed.annotation_dataframe().iloc[0]["point"] == [10, 20, 3]
+
+
 def test_polyline_annotation_parsing():
     """Test that polyline annotations are parsed into the annotation dataframe."""
     state = {
