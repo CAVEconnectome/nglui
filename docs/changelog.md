@@ -7,6 +7,18 @@ This project attempts to follow [Semantic Versioning](https://semver.org) and us
 ### Added
 
 - **Precomputed**: New `nglui.precomputed` module writes DataFrames as Neuroglancer precomputed annotations to local or cloud storage: `PointAnnotationWriter`, `LineAnnotationWriter`, `BoundingBoxAnnotationWriter`, and `EllipsoidAnnotationWriter`. Columns become typed properties (strings, categoricals, and booleans become enums) and relationships, such as synapse partner root IDs, for showing only the annotations of selected segments. The by-ID and relationship indexes are sharded, and a multi-scale spatial index lets Neuroglancer browse large collections. Positions are taken to be in the units of the target resolution; set `data_resolution` (nm per unit, e.g. `[1, 1, 1]`) when they differ. Requires `tensorstore`: `pip install 'nglui[precomputed]'`.
+- **Parser**: `point_annotations`, `line_annotations`, `bbox_annotations`, `sphere_annotations`, `polyline_annotations`, and `group_annotations` take a keyword-only `point_resolution`, which returns coordinates in viewer x, y, z with the layer's source transform applied, as `annotation_dataframe` does.
+
+### Fixed
+
+- **Parser**: `annotation_dataframe(point_resolution=...)` now uses each annotation layer's source transform. Neuroglancer stores local annotations in the layer's source space, which can have a different resolution from the viewer, so points stored at 8 × 8 × 40 nm in a 4 × 4 × 40 nm viewer were not rescaled (#117). Source dimensions are matched to viewer dimensions by position, as Neuroglancer does (they are often named `0, 1, 2`), and a transform matrix is applied in full, including axis permutations, rotations, and translations. Ellipsoid radii are scaled with the transform's linear part.
+- **Parser**: `point_resolution` failed on states made with nglui's own `StateBuilder`, whose annotation sources are lists. It also failed on layers whose source is a URL string or has no transform; those now use the global dimensions.
+- **Parser**: In legacy states, an annotation layer's own `voxelSize` is now used for `point_resolution`, rather than always using the navigation voxel size.
+- **Parser**: `annotation_dataframe(split_points=True)` raised a `ValueError` when the state had line, bounding box, or ellipsoid annotations.
+
+### Changed
+
+- **Parser**: Without `point_resolution`, `annotation_dataframe` still returns coordinates as stored, but now warns when layers store them in different spaces, or not as plain x, y, z, since such a dataframe mixes units.
 
 ## [4.10.0] - 2026-12-10
 

@@ -1,5 +1,6 @@
 import re
-from typing import Optional, Tuple, Union
+import warnings
+from typing import Any, Callable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -14,21 +15,123 @@ def _is_spelunker_state(state) -> bool:
     return "dimensions" in state.keys()
 
 
-def _data_resolution(state, layer=None) -> Tuple[float, float, float]:
-    """Get the data resolution from the state"""
-    if _is_spelunker_state(state):
-        if layer is None:
-            raise ValueError("Layer must be specified for spelunker state")
-        l = get_layer(state, layer)
-        dims = l["source"]["transform"]["outputDimensions"]
-        # parse_unit returns in meters always
-        dim_x = parse_unit(*dims["x"])[0] * 10**9
-        dim_y = parse_unit(*dims["y"])[0] * 10**9
-        dim_z = parse_unit(*dims["z"])[0] * 10**9
-        return (dim_x, dim_y, dim_z)
+_SPATIAL_AXES = ("x", "y", "z")
+
+
+def _dimension_scales(dims: dict) -> np.ndarray:
+    """Scale of each dimension of a Neuroglancer coordinate space, in order.
+
+    Lengths come back in nanometers. Any other unit (time, unitless) is left in its
+    base unit, since it never takes part in a spatial conversion.
+    """
+    scales = []
+    for scale, unit in dims.values():
+        value, base_unit = parse_unit(scale, unit)
+        if base_unit == "m":
+            # Rounding drops float noise such as 8e-9 * 1e9 == 8.000000000000002.
+            value = round(value * 1e9, 9)
+        scales.append(value)
+    return np.array(scales, dtype=float)
+
+
+def _local_source_transform(layer: dict) -> Optional[dict]:
+    """The coordinate transform of an annotation layer's local source, if it has one.
+
+    A layer's source can be a URL string, a source object, or a list of either.
+    Only a source object carries a transform.
+    """
+    source = layer.get("source")
+    candidates = source if isinstance(source, list) else [source]
+    sources = [s for s in candidates if isinstance(s, dict)]
+    local = [s for s in sources if str(s.get("url", "")).startswith("local://")]
+    for s in local or sources:
+        if s.get("transform"):
+            return s["transform"]
+    return None
+
+
+def _layer_coordinate_transform(
+    state: dict, layer_name: str
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Affine map from an annotation layer's stored coordinates to physical x, y, z.
+
+    Neuroglancer stores local annotations in the source (input) space of the layer's
+    coordinate transform, and only converts them to the viewer's space for display.
+    For a transform with input scales ``s_in``, output scales ``s_out`` and matrix
+    ``[M | t]``, an annotation at ``p`` is shown at output coordinate
+    ``out_i = sum_j M[i, j] * p_j * s_in[j] / s_out[i] + t_i``. Input and output
+    dimensions are paired by position, not by name: the input dimensions are often
+    named ``0, 1, 2``.
+
+    Parameters
+    ----------
+    state : dict
+        Neuroglancer state dictionary
+    layer_name : str
+        Name of an annotation layer
+
+    Returns
+    -------
+    A : np.ndarray
+        Array of shape (3, rank) mapping stored coordinates to x, y, z in nanometers.
+    b : np.ndarray
+        Translation of shape (3,), in nanometers.
+        A stored point ``p`` lies at ``A @ p + b`` nanometers.
+    """
+    layer = get_layer(state, layer_name)
+    if not _is_spelunker_state(state):
+        # Legacy states store annotations in the layer's own voxel size, which falls
+        # back to the navigation voxel size.
+        voxel_size = (
+            layer.get("voxelSize")
+            or (state["navigation"]["pose"]["position"]["voxelSize"])
+        )
+        return np.diag(np.array(voxel_size, dtype=float)), np.zeros(3)
+
+    transform = _local_source_transform(layer) or {}
+    out_dims = transform.get("outputDimensions") or state["dimensions"]
+    in_dims = transform.get("inputDimensions") or out_dims
+    rank = len(out_dims)
+    if len(in_dims) != rank:
+        raise ValueError(
+            f"Layer '{layer_name}' has {len(in_dims)} input dimensions but {rank} "
+            "output dimensions."
+        )
+    matrix = transform.get("matrix")
+    if matrix is None:
+        matrix = np.hstack([np.eye(rank), np.zeros((rank, 1))])
     else:
-        dims = state["navigation"]["pose"]["position"]["voxelSize"]
-    return tuple(dims)
+        matrix = np.array(matrix, dtype=float)
+        if matrix.shape != (rank, rank + 1):
+            raise ValueError(
+                f"Layer '{layer_name}' has a transform matrix of shape "
+                f"{matrix.shape}; expected {(rank, rank + 1)}."
+            )
+
+    out_names = list(out_dims.keys())
+    missing = [ax for ax in _SPATIAL_AXES if ax not in out_names]
+    if missing:
+        raise ValueError(
+            f"Layer '{layer_name}' has no output dimension named {missing}; "
+            f"found {out_names}, so its points cannot be placed in x, y, z."
+        )
+    rows = [out_names.index(ax) for ax in _SPATIAL_AXES]
+
+    s_in = _dimension_scales(in_dims)
+    s_out = _dimension_scales(out_dims)
+    A = matrix[rows, :rank] * s_in[np.newaxis, :]
+    b = matrix[rows, rank] * s_out[rows]
+    return A, b
+
+
+def _is_axis_aligned_xyz(A: np.ndarray, b: np.ndarray) -> bool:
+    """Whether stored coordinates are already x, y, z, each at a fixed scale."""
+    return (
+        A.shape == (3, 3)
+        and np.allclose(A, np.diag(np.diag(A)))
+        and bool(np.all(np.diag(A) > 0))
+        and np.allclose(b, 0)
+    )
 
 
 def layer_names(state: dict, include_archived: bool = True) -> list:
@@ -409,6 +512,29 @@ def _extract_segments(anno):
     return [int(x) for x in seg_list]
 
 
+def _convert_geometry(
+    state: dict,
+    layer_name: str,
+    anno_type: str,
+    geometry: list,
+    point_resolution: Sequence[float],
+) -> list:
+    """Convert extracted annotation geometry to viewer x, y, z at a resolution."""
+    to_points, to_extents = _layer_point_converters(state, layer_name, point_resolution)
+    if anno_type == "point":
+        return [to_points(geometry[0])]
+    if anno_type in ("line", "bbox"):
+        return [to_points(geometry[0]), to_points(geometry[1])]
+    if anno_type == "sphere":
+        return [to_points(geometry[0]), to_extents(geometry[1])]
+    if anno_type == "polyline":
+        return [[to_points(pts) for pts in geometry[0]]]
+    if anno_type == "group":
+        sources = [None if p is None else to_points([p])[0] for p in geometry[0]]
+        return [sources, geometry[1]]
+    raise ValueError(f"Unknown annotation type '{anno_type}'")
+
+
 def _generic_annotations(
     state,
     layer_name,
@@ -418,9 +544,12 @@ def _generic_annotations(
     group,
     anno_type,
     anno_id=False,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     annos = _get_map[anno_type](state, layer_name)
     out = _extraction_map[anno_type](annos)
+    if point_resolution is not None:
+        out = _convert_geometry(state, layer_name, anno_type, out, point_resolution)
     if description:
         desc = [anno.get("description", None) for anno in annos]
         out.append(desc)
@@ -464,6 +593,8 @@ def point_annotations(
     tags: bool = False,
     group: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     """Get all point annotation points and other info from a layer.
 
@@ -479,6 +610,10 @@ def point_annotations(
         If True, also returns list of linked segmentations, by default False
     tags : bool, optional
         If True, also returns list of tags, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
 
     Returns
     -------
@@ -502,6 +637,7 @@ def point_annotations(
         group=group,
         anno_type="point",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -513,6 +649,8 @@ def line_annotations(
     tags: bool = False,
     group: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     """Get all line annotation points and other info from a layer.
 
@@ -528,6 +666,10 @@ def line_annotations(
         If True, also returns list of linked segmentations, by default False
     tags : bool, optional
         If True, also returns list of tags, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
 
     Returns
     -------
@@ -553,6 +695,7 @@ def line_annotations(
         group,
         "line",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -564,6 +707,8 @@ def bbox_annotations(
     tags: bool = False,
     group: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     """Get all bounding box annotation points and other info from a layer.
 
@@ -579,6 +724,10 @@ def bbox_annotations(
         If True, also returns list of linked segmentations, by default False
     tags : bool, optional
         If True, also returns list of tags, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
 
     Returns
     -------
@@ -604,6 +753,7 @@ def bbox_annotations(
         group,
         "bbox",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -615,7 +765,47 @@ def polyline_annotations(
     tags: bool = False,
     group: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
+    """Get all polyline annotation points and other info from a layer.
+
+    Parameters
+    ----------
+    state : dict
+        Neuroglancer state as JSON dict
+    layer_name : str
+        Layer name
+    description : bool, optional
+        If True, also returns descriptions as well. By default False
+    linked_segmentations : bool, optional
+        If True, also returns list of linked segmentations, by default False
+    tags : bool, optional
+        If True, also returns list of tags, by default False
+    group : bool, optional
+        If True, also returns list of group ids, by default False
+    anno_id : bool, optional
+        If True, also returns list of annotation ids, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
+
+    Returns
+    -------
+    anno_points : list
+        List of N polylines, each a list of 3-element points (as list).
+    anno_descriptions : list
+        List of N strings (or None), only returned if description=True.
+    anno_linked_segmentations : list
+        List of N lists of object ids. Only returned if linked_segmentations=True.
+    anno_tags : list
+        List of N lists of tag ids. Only returned if tags=True.
+    anno_group : list
+        List of group ids (as string) or None for annotations. Only returned if group=True
+    anno_ids : list
+        List of N annotation ids. Only returned if anno_id=True.
+    """
     return _generic_annotations(
         state,
         layer_name,
@@ -625,6 +815,7 @@ def polyline_annotations(
         group,
         "polyline",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -636,6 +827,8 @@ def sphere_annotations(
     tags: bool = False,
     group: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     """Get all sphere annotation points and other info from a layer.
 
@@ -651,6 +844,10 @@ def sphere_annotations(
         If True, also returns list of linked segmentations, by default False
     tags : bool, optional
         If True, also returns list of tags, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
 
     Returns
     -------
@@ -676,6 +873,7 @@ def sphere_annotations(
         group,
         "sphere",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -686,6 +884,8 @@ def group_annotations(
     linked_segmentations: bool = False,
     tags: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     """All group annotations and their associated points
 
@@ -701,6 +901,10 @@ def group_annotations(
         If True, also returns list of linked segmentations, by default False
     tags : bool, optional
         If True, also returns list of tags, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
 
     Returns
     -------
@@ -724,6 +928,7 @@ def group_annotations(
         group=False,
         anno_type="group",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -804,6 +1009,53 @@ def _concat_list(d):
     return d_out
 
 
+def _layer_point_converters(
+    state: dict,
+    layer_name: str,
+    point_resolution: Optional[Sequence[float]],
+) -> Tuple[Callable[[Any], list], Callable[[Any], list]]:
+    """Functions converting a layer's stored points and extents for the dataframe.
+
+    Without a ``point_resolution``, both return the stored coordinates unchanged.
+    With one, points go through the layer's full coordinate transform into viewer
+    x, y, z at that resolution. Extents, such as ellipsoid radii, are lengths, so
+    they take the transform's linear part without its translation. That is exact
+    for scaling and axis permutations; under a rotation an axis-aligned ellipsoid
+    is no longer axis-aligned, and the radii are only its bounding half-widths.
+    """
+    if point_resolution is None:
+
+        def unchanged(values: Any) -> list:
+            return np.array(values).tolist()
+
+        return unchanged, unchanged
+
+    A, b = _layer_coordinate_transform(state, layer_name)
+    resolution = np.asarray(point_resolution, dtype=float).reshape(3)
+    A = A / resolution[:, np.newaxis]
+    b = b / resolution
+    rank = A.shape[1]
+
+    def as_rows(values: Any) -> np.ndarray:
+        arr = np.array(values, dtype=float)
+        if arr.size == 0:
+            return arr.reshape(0, rank)
+        if arr.ndim != 2 or arr.shape[1] != rank:
+            raise ValueError(
+                f"Layer '{layer_name}' has a {rank}-dimensional coordinate space, "
+                f"but an annotation has coordinates of shape {arr.shape[1:]}."
+            )
+        return arr
+
+    def to_points(values: Any) -> list:
+        return (as_rows(values) @ A.T + b).tolist()
+
+    def to_extents(values: Any) -> list:
+        return (as_rows(values) @ np.abs(A).T).tolist()
+
+    return to_points, to_extents
+
+
 def _parse_layer_dataframe(
     state, ln, expand_tags, point_resolution=None, split_points=False
 ):
@@ -816,11 +1068,7 @@ def _parse_layer_dataframe(
     group_ids = []
     descs = []
     anno_ids = []
-    if point_resolution is not None:
-        data_resolution = np.array(_data_resolution(state, layer=ln))
-        scaling = data_resolution / np.array(point_resolution)
-    else:
-        scaling = np.array([1, 1, 1])
+    to_points, to_extents = _layer_point_converters(state, ln, point_resolution)
     p_pt, p_desc, p_seg, p_tag, p_grp, p_aid = point_annotations(
         state,
         ln,
@@ -830,7 +1078,7 @@ def _parse_layer_dataframe(
         group=True,
         anno_id=True,
     )
-    p_pt = (np.array(p_pt).reshape(-1, 3) * scaling).tolist()
+    p_pt = to_points(p_pt)
     n_p_pts = len(p_pt)
 
     p_type = ["point"] * n_p_pts
@@ -857,8 +1105,8 @@ def _parse_layer_dataframe(
         group=True,
         anno_id=True,
     )
-    l_ptA = (np.array(l_ptA).reshape(-1, 3) * scaling).tolist()
-    l_ptB = (np.array(l_ptB).reshape(-1, 3) * scaling).tolist()
+    l_ptA = to_points(l_ptA)
+    l_ptB = to_points(l_ptB)
     n_l_pts = len(l_ptA)
     l_type = ["line"] * n_l_pts
     l_ln = [ln] * n_l_pts
@@ -883,8 +1131,8 @@ def _parse_layer_dataframe(
         group=True,
         anno_id=True,
     )
-    s_ptA = (np.array(s_ptA).reshape(-1, 3) * scaling).tolist()
-    s_ptB = (np.array(s_ptB).reshape(-1, 3) * scaling).tolist()
+    s_ptA = to_points(s_ptA)
+    s_ptB = to_extents(s_ptB)
     n_s_pts = len(s_ptA)
     s_type = ["sphere"] * n_s_pts
     s_ln = [ln] * n_s_pts
@@ -909,8 +1157,8 @@ def _parse_layer_dataframe(
         group=True,
         anno_id=True,
     )
-    b_ptA = (np.array(b_ptA).reshape(-1, 3) * scaling).tolist()
-    b_ptB = (np.array(b_ptB).reshape(-1, 3) * scaling).tolist()
+    b_ptA = to_points(b_ptA)
+    b_ptB = to_points(b_ptB)
     n_b_pts = len(b_ptA)
     b_type = ["bbox"] * n_b_pts
     b_ln = [ln] * n_b_pts
@@ -935,7 +1183,7 @@ def _parse_layer_dataframe(
         group=True,
         anno_id=True,
     )
-    pl_pts = [(np.array(pts).reshape(-1, 3) * scaling).tolist() for pts in pl_pts]
+    pl_pts = [to_points(pts) for pts in pl_pts]
     n_pl_pts = len(pl_pts)
     pl_type = ["polyline"] * n_pl_pts
     pl_ln = [ln] * n_pl_pts
@@ -976,13 +1224,13 @@ def _parse_layer_dataframe(
             lambda x: x[2]
         )
         df.loc[non_polyline, "pointB_x"] = df.loc[non_polyline, "pointB"].apply(
-            lambda x: x[0] if not np.isnan(x) else np.nan
+            lambda x: x[0] if isinstance(x, list) else np.nan
         )
         df.loc[non_polyline, "pointB_y"] = df.loc[non_polyline, "pointB"].apply(
-            lambda x: x[1] if not np.isnan(x) else np.nan
+            lambda x: x[1] if isinstance(x, list) else np.nan
         )
         df.loc[non_polyline, "pointB_z"] = df.loc[non_polyline, "pointB"].apply(
-            lambda x: x[2] if not np.isnan(x) else np.nan
+            lambda x: x[2] if isinstance(x, list) else np.nan
         )
         df.loc[non_polyline, "point"] = np.nan
         df.drop(columns=["pointB"], inplace=True)
@@ -1063,7 +1311,11 @@ def annotation_dataframe(
         If True, expand tags into separate boolean columns named by the tag label. By default False.
         Note that if tag labels are duplicated in multiple layers, the values will appear in the same column.
     point_resolution : Tuple[float, float, float], optional
-        If provided, points will be rescaled to the provided x, y, z resolution (in nanometers). By default None.
+        If provided, points are returned in the viewer's x, y, z coordinates at this resolution
+        (in nanometers per unit). Each layer's source transform is applied, including source
+        dimensions that differ from the viewer's and any transform matrix. By default None, which
+        returns coordinates as stored in the state: each layer in its own source space, which can
+        differ between layers. A warning is raised when it does.
     split_points : bool, optional
         If True, points will be split into separate x, y, z columns. By default False.
     include_archived : bool, optional
@@ -1075,6 +1327,9 @@ def annotation_dataframe(
         Dataframe with columns: layer, anno_type, point, pointB, linked_segmentation, tags, anno_id, group_id, description.
         If expand_tags is True, an additional boolean column will be added for each tag.
     """
+    layers = annotation_layers(state, include_archived=include_archived)
+    if point_resolution is None:
+        _warn_on_mixed_stored_coordinates(state, layers)
     dfs = [
         _parse_layer_dataframe(
             state,
@@ -1083,9 +1338,63 @@ def annotation_dataframe(
             point_resolution=point_resolution,
             split_points=split_points,
         )
-        for ln in annotation_layers(state, include_archived=include_archived)
+        for ln in layers
     ]
     return pd.concat(dfs, ignore_index=True)
+
+
+def _warn_on_mixed_stored_coordinates(state: dict, layers: list) -> None:
+    """Warn when stored coordinates cannot be read as one x, y, z frame.
+
+    Without a ``point_resolution`` the dataframe holds coordinates as stored, so it is
+    only coherent if every layer with annotations stores them the same way, as x, y, z.
+    """
+    frames = {}
+    for ln in layers:
+        if not get_layer(state, ln).get("annotations"):
+            continue
+        try:
+            frames[ln] = _layer_coordinate_transform(state, ln)
+        except (KeyError, TypeError, ValueError):
+            # A layer that cannot be resolved is reported when a resolution is
+            # requested; it must not break parsing raw coordinates.
+            continue
+    if not frames:
+        return
+    names = list(frames)
+    A0, b0 = frames[names[0]]
+    differ = any(
+        frames[ln][0].shape != A0.shape
+        or not np.allclose(frames[ln][0], A0)
+        or not np.allclose(frames[ln][1], b0)
+        for ln in names[1:]
+    )
+    unaligned = [ln for ln in names if not _is_axis_aligned_xyz(*frames[ln])]
+    if not differ and not unaligned:
+        return
+    if differ:
+        detail = "these layers store coordinates in different spaces: " + ", ".join(
+            f"'{ln}' ({_describe_frame(*frames[ln])})" for ln in names
+        )
+    else:
+        detail = (
+            "these layers do not store plain x, y, z coordinates (their transform "
+            "rotates, permutes, or translates them, or adds dimensions): "
+            + ", ".join(f"'{ln}'" for ln in unaligned)
+        )
+    warnings.warn(
+        "annotation_dataframe returned coordinates as stored, but "
+        f"{detail}. Pass point_resolution (e.g. [1, 1, 1] for nanometers) to get "
+        "every point in the same viewer x, y, z coordinates.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
+def _describe_frame(A: np.ndarray, b: np.ndarray) -> str:
+    if _is_axis_aligned_xyz(A, b):
+        return "resolution " + " x ".join(f"{v:g}" for v in np.diag(A)) + " nm"
+    return "transformed"
 
 
 class StateParser:
@@ -1138,7 +1447,11 @@ class StateParser:
             If True, expand tags into separate boolean columns named by the tag label. By default False.
             Note that if tag labels are duplicated in multiple layers, the values will appear in the same column.
         point_resolution : Tuple[float, float, float], optional
-            If provided, points will be rescaled to the provided x, y, z resolution (in nanometers). By default None.
+            If provided, points are returned in the viewer's x, y, z coordinates at this resolution
+            (in nanometers per unit). Each layer's source transform is applied, including source
+            dimensions that differ from the viewer's and any transform matrix. By default None, which
+            returns coordinates as stored in the state: each layer in its own source space, which can
+            differ between layers. A warning is raised when it does.
         split_points : bool, optional
             If True, points will be split into separate x, y, z columns. By default False.
         include_archived : bool, optional
