@@ -8,6 +8,15 @@ This project attempts to follow [Semantic Versioning](https://semver.org) and us
 
 - **Precomputed**: New `nglui.precomputed` module writes DataFrames as Neuroglancer precomputed annotations to local or cloud storage: `PointAnnotationWriter`, `LineAnnotationWriter`, `BoundingBoxAnnotationWriter`, and `EllipsoidAnnotationWriter`. Columns become typed properties (strings, categoricals, and booleans become enums) and relationships, such as synapse partner root IDs, for showing only the annotations of selected segments. The by-ID and relationship indexes are sharded, and a multi-scale spatial index lets Neuroglancer browse large collections. Positions are taken to be in the units of the target resolution; set `data_resolution` (nm per unit, e.g. `[1, 1, 1]`) when they differ. Requires `tensorstore`: `pip install 'nglui[precomputed]'`.
 
+### Fixed
+
+- **Parser**: `extract_multicut` ignored its `seg_layer` argument and always looked for a layer named `seg`.
+- **Parser**: `view_settings` raised `KeyError` on modern states. It now returns `position` and `voxelSize` for both formats, plus each format's own zoom and orientation keys.
+- **Parser**: `get_selected_ids` and `selection_dataframe` raised on segmentation layers with nothing selected (no `segments` key) or with segment ids written as numbers.
+- **Parser**: `layer_source` raised `AttributeError` when a source list contained plain URL strings.
+- **Parser**: `annotation_dataframe` raised on states with no annotation layers; it now returns an empty dataframe with the usual columns.
+- **Parser**: `get_layer` on a missing layer now names the layer and lists the layers in the state.
+
 ## [4.10.0] - 2026-12-10
 
 ### Added
