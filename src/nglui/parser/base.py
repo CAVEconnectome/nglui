@@ -512,6 +512,29 @@ def _extract_segments(anno):
     return [int(x) for x in seg_list]
 
 
+def _convert_geometry(
+    state: dict,
+    layer_name: str,
+    anno_type: str,
+    geometry: list,
+    point_resolution: Sequence[float],
+) -> list:
+    """Convert extracted annotation geometry to viewer x, y, z at a resolution."""
+    to_points, to_extents = _layer_point_converters(state, layer_name, point_resolution)
+    if anno_type == "point":
+        return [to_points(geometry[0])]
+    if anno_type in ("line", "bbox"):
+        return [to_points(geometry[0]), to_points(geometry[1])]
+    if anno_type == "sphere":
+        return [to_points(geometry[0]), to_extents(geometry[1])]
+    if anno_type == "polyline":
+        return [[to_points(pts) for pts in geometry[0]]]
+    if anno_type == "group":
+        sources = [None if p is None else to_points([p])[0] for p in geometry[0]]
+        return [sources, geometry[1]]
+    raise ValueError(f"Unknown annotation type '{anno_type}'")
+
+
 def _generic_annotations(
     state,
     layer_name,
@@ -521,9 +544,12 @@ def _generic_annotations(
     group,
     anno_type,
     anno_id=False,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     annos = _get_map[anno_type](state, layer_name)
     out = _extraction_map[anno_type](annos)
+    if point_resolution is not None:
+        out = _convert_geometry(state, layer_name, anno_type, out, point_resolution)
     if description:
         desc = [anno.get("description", None) for anno in annos]
         out.append(desc)
@@ -567,6 +593,8 @@ def point_annotations(
     tags: bool = False,
     group: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     """Get all point annotation points and other info from a layer.
 
@@ -582,6 +610,10 @@ def point_annotations(
         If True, also returns list of linked segmentations, by default False
     tags : bool, optional
         If True, also returns list of tags, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
 
     Returns
     -------
@@ -605,6 +637,7 @@ def point_annotations(
         group=group,
         anno_type="point",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -616,6 +649,8 @@ def line_annotations(
     tags: bool = False,
     group: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     """Get all line annotation points and other info from a layer.
 
@@ -631,6 +666,10 @@ def line_annotations(
         If True, also returns list of linked segmentations, by default False
     tags : bool, optional
         If True, also returns list of tags, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
 
     Returns
     -------
@@ -656,6 +695,7 @@ def line_annotations(
         group,
         "line",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -667,6 +707,8 @@ def bbox_annotations(
     tags: bool = False,
     group: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     """Get all bounding box annotation points and other info from a layer.
 
@@ -682,6 +724,10 @@ def bbox_annotations(
         If True, also returns list of linked segmentations, by default False
     tags : bool, optional
         If True, also returns list of tags, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
 
     Returns
     -------
@@ -707,6 +753,7 @@ def bbox_annotations(
         group,
         "bbox",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -718,7 +765,47 @@ def polyline_annotations(
     tags: bool = False,
     group: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
+    """Get all polyline annotation points and other info from a layer.
+
+    Parameters
+    ----------
+    state : dict
+        Neuroglancer state as JSON dict
+    layer_name : str
+        Layer name
+    description : bool, optional
+        If True, also returns descriptions as well. By default False
+    linked_segmentations : bool, optional
+        If True, also returns list of linked segmentations, by default False
+    tags : bool, optional
+        If True, also returns list of tags, by default False
+    group : bool, optional
+        If True, also returns list of group ids, by default False
+    anno_id : bool, optional
+        If True, also returns list of annotation ids, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
+
+    Returns
+    -------
+    anno_points : list
+        List of N polylines, each a list of 3-element points (as list).
+    anno_descriptions : list
+        List of N strings (or None), only returned if description=True.
+    anno_linked_segmentations : list
+        List of N lists of object ids. Only returned if linked_segmentations=True.
+    anno_tags : list
+        List of N lists of tag ids. Only returned if tags=True.
+    anno_group : list
+        List of group ids (as string) or None for annotations. Only returned if group=True
+    anno_ids : list
+        List of N annotation ids. Only returned if anno_id=True.
+    """
     return _generic_annotations(
         state,
         layer_name,
@@ -728,6 +815,7 @@ def polyline_annotations(
         group,
         "polyline",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -739,6 +827,8 @@ def sphere_annotations(
     tags: bool = False,
     group: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     """Get all sphere annotation points and other info from a layer.
 
@@ -754,6 +844,10 @@ def sphere_annotations(
         If True, also returns list of linked segmentations, by default False
     tags : bool, optional
         If True, also returns list of tags, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
 
     Returns
     -------
@@ -779,6 +873,7 @@ def sphere_annotations(
         group,
         "sphere",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 
@@ -789,6 +884,8 @@ def group_annotations(
     linked_segmentations: bool = False,
     tags: bool = False,
     anno_id: bool = False,
+    *,
+    point_resolution: Optional[Sequence[float]] = None,
 ):
     """All group annotations and their associated points
 
@@ -804,6 +901,10 @@ def group_annotations(
         If True, also returns list of linked segmentations, by default False
     tags : bool, optional
         If True, also returns list of tags, by default False
+    point_resolution : Sequence[float], optional
+        If provided, coordinates are returned in the viewer's x, y, z at this resolution
+        (in nanometers per unit), applying the layer's source transform. By default None,
+        which returns coordinates as stored, in the layer's own source space.
 
     Returns
     -------
@@ -827,6 +928,7 @@ def group_annotations(
         group=False,
         anno_type="group",
         anno_id=anno_id,
+        point_resolution=point_resolution,
     )
 
 

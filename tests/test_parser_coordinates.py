@@ -344,3 +344,82 @@ class TestMixedCoordinateWarning:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert _first_point(state, None) == [1, 2, 3]
+
+
+class TestPerTypeFunctions:
+    """The per-type accessors take the same point_resolution as the dataframe."""
+
+    @pytest.fixture
+    def state(self) -> Dict[str, Any]:
+        transform = {"outputDimensions": VIEWER_4NM, "inputDimensions": SOURCE_8NM}
+        return _state(_local(transform), ALL_TYPES)
+
+    def test_point(self, state):
+        assert parser.point_annotations(state, "anno", point_resolution=[4, 4, 40]) == [
+            [20, 40, 3]
+        ]
+
+    @pytest.mark.parametrize("func", ["line_annotations", "bbox_annotations"])
+    def test_two_point_types(self, state, func):
+        pt_a, pt_b = getattr(parser, func)(state, "anno", point_resolution=[4, 4, 40])
+        assert pt_a == [[20, 40, 3]]
+        assert pt_b == [[24, 44, 4]]
+
+    def test_sphere_radii_scale_without_translation(self, state):
+        state["layers"][0]["source"]["transform"]["matrix"] = [
+            [1, 0, 0, 100],
+            [0, 1, 0, 0],
+            [0, 0, 1, 0],
+        ]
+        centers, radii = parser.sphere_annotations(
+            state, "anno", point_resolution=[4, 4, 40]
+        )
+        assert centers == [[120, 40, 3]]
+        assert radii == [[10, 12, 1]]
+
+    def test_polyline(self, state):
+        assert parser.polyline_annotations(
+            state, "anno", point_resolution=[4, 4, 40]
+        ) == [[[20, 40, 3], [24, 44, 4]]]
+
+    def test_extra_outputs_are_unchanged(self, state):
+        pts, ids = parser.point_annotations(
+            state, "anno", anno_id=True, point_resolution=[4, 4, 40]
+        )
+        assert pts == [[20, 40, 3]]
+        assert ids == ["pt"]
+
+    def test_no_resolution_returns_stored_values(self, state):
+        assert parser.point_annotations(state, "anno") == [[10, 20, 3]]
+
+    def test_matches_dataframe(self, state):
+        df = parser.annotation_dataframe(state, point_resolution=[1, 1, 1])
+        pts = parser.point_annotations(state, "anno", point_resolution=[1, 1, 1])
+        assert df.set_index("anno_id").loc["pt", "point"] == pts[0]
+
+    def test_resolution_is_keyword_only(self, state):
+        with pytest.raises(TypeError):
+            parser.point_annotations(
+                state, "anno", False, False, False, False, False, [4, 4, 40]
+            )
+
+    def test_legacy_group_sources(self):
+        state = {
+            "layers": [
+                {
+                    "type": "annotation",
+                    "name": "anno",
+                    "voxelSize": [8, 8, 40],
+                    "annotations": [
+                        {"type": "collection", "source": [10, 20, 3], "id": "g1"},
+                        {"type": "collection", "id": "g2"},
+                    ],
+                }
+            ],
+            "navigation": {"pose": {"position": {"voxelSize": [4, 4, 40]}}},
+        }
+        sources, ids = parser.group_annotations(
+            state, "anno", point_resolution=[4, 4, 40]
+        )
+        assert sources == [[20, 40, 3], None]
+        assert ids == ["g1", "g2"]
