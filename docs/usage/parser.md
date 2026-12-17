@@ -51,3 +51,14 @@ will give you a dataframe where each row is an annotation, and columns show laye
 Another option that is sometimes useful is `split_points=True`, which will create a separate column for each x, y, or z coordinate in the annotation.
 Note that polyline annotations will come back with all points in the "point" field.
 
+### Annotation coordinates
+
+By default, points come back exactly as they are stored in the state. Neuroglancer stores each annotation layer's points in that layer's own source space, which need not match the viewer: a layer can hold points at 8 × 8 × 40 nm in a 4 × 4 × 40 nm viewer, or apply a transform matrix. To get every point in the same viewer coordinates, pass `point_resolution`, the x, y, z resolution in nanometers per unit you want back:
+
+```python
+state_parser.annotation_dataframe(point_resolution=[4, 4, 40])  # viewer voxels
+state_parser.annotation_dataframe(point_resolution=[1, 1, 1])  # nanometers
+```
+
+This applies each layer's full source transform, so points land where Neuroglancer displays them. If you leave `point_resolution` out and the layers store their points in different spaces, the parser warns you that the dataframe mixes units.
+
