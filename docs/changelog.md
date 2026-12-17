@@ -20,6 +20,15 @@ This project attempts to follow [Semantic Versioning](https://semver.org) and us
 
 - **Parser**: Without `point_resolution`, `annotation_dataframe` still returns coordinates as stored, but now warns when layers store them in different spaces, or not as plain x, y, z, since such a dataframe mixes units.
 
+### Fixed
+
+- **Parser**: `extract_multicut` ignored its `seg_layer` argument and always looked for a layer named `seg`.
+- **Parser**: `view_settings` raised `KeyError` on modern states. It now returns `position` and `voxelSize` for both formats, plus each format's own zoom and orientation keys.
+- **Parser**: `get_selected_ids` and `selection_dataframe` raised on segmentation layers with nothing selected (no `segments` key) or with segment ids written as numbers.
+- **Parser**: `layer_source` raised `AttributeError` when a source list contained plain URL strings.
+- **Parser**: `annotation_dataframe` raised on states with no annotation layers; it now returns an empty dataframe with the usual columns.
+- **Parser**: `get_layer` on a missing layer now names the layer and lists the layers in the state.
+
 ## [4.10.0] - 2026-12-10
 
 ### Added

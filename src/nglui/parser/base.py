@@ -251,7 +251,7 @@ def layer_source(state: dict, layer_name: str) -> Union[str, list]:
     l = get_layer(state, layer_name)
     source = l.get("source", None)
     if isinstance(source, list):
-        source = [s.get("url", None) for s in source]
+        source = [s.get("url", None) if isinstance(s, dict) else s for s in source]
     elif isinstance(source, dict):
         source = source.get("url", None)
     return source
@@ -350,13 +350,24 @@ def get_layer(state: dict, layer_name: str) -> dict:
     layer : dict
         Layer data contents
     """
-    layer_ind = layer_names(state).index(layer_name)
-    return state["layers"][layer_ind]
+    names = layer_names(state)
+    if layer_name not in names:
+        raise ValueError(f"No layer named '{layer_name}'. Layers in state: {names}")
+    return state["layers"][names.index(layer_name)]
+
+
+def _global_voxel_size(state: dict) -> list:
+    """The x, y, z scale of a state's global coordinate space, in nanometers."""
+    dims = state["dimensions"]
+    return [round(parse_unit(*dims[ax])[0] * 1e9, 9) for ax in ("x", "y", "z")]
 
 
 def view_settings(state: dict) -> dict:
-    """Get all data about the view state in neuroglancer: position,
-    image zoom, orientation and zoom of the 3d view, and voxel size.
+    """Get all data about the view state in neuroglancer.
+
+    Modern and legacy states describe the view differently, and the keys returned
+    follow the state's own format rather than translating between them, since zoom
+    levels do not convert one to one.
 
     Parameters
     ----------
@@ -366,9 +377,22 @@ def view_settings(state: dict) -> dict:
     Returns
     -------
     view : dict
-        Dictionary with keys: position, zoomFactor, perspectiveOrientation,
-        perspectiveZoom, and voxelSize
+        For both formats, ``position`` (in voxels of ``voxelSize``) and ``voxelSize``
+        (x, y, z in nanometers). Modern states (with a top-level ``dimensions``) add
+        ``crossSectionScale``, ``crossSectionOrientation``, ``projectionScale``, and
+        ``projectionOrientation``. Legacy states add ``zoomFactor``,
+        ``perspectiveOrientation``, and ``perspectiveZoom``. Values missing from the
+        state are None.
     """
+    if _is_spelunker_state(state):
+        return {
+            "position": state.get("position"),
+            "voxelSize": _global_voxel_size(state),
+            "crossSectionScale": state.get("crossSectionScale"),
+            "crossSectionOrientation": state.get("crossSectionOrientation"),
+            "projectionScale": state.get("projectionScale"),
+            "projectionOrientation": state.get("projectionOrientation"),
+        }
     view = {}
     view["position"] = state["navigation"]["pose"]["position"]["voxelCoordinates"]
     view["zoomFactor"] = state["navigation"].get("zoomFactor", None)
@@ -407,8 +431,11 @@ def get_selected_ids(
                 "Segmentation layer must be specified since the state has more than one"
             )
     l = get_layer(state, layer)
-    selected_ids = [int(s) for s in l["segments"] if s[0] != "!"]
-    invisible_ids = [int(s[1:]) for s in l["segments"] if s[0] == "!"]
+    # A layer with nothing selected has no segments key. Neuroglancer writes ids as
+    # strings, with "!" marking hidden ones, but also accepts plain numbers.
+    segments = [str(s) for s in l.get("segments", [])]
+    selected_ids = [int(s) for s in segments if not s.startswith("!")]
+    invisible_ids = [int(s[1:]) for s in segments if s.startswith("!")]
     if return_nonvisible:
         return selected_ids, invisible_ids
     else:
@@ -966,7 +993,12 @@ def extract_multicut(
             raise ValueError(
                 "State has multiple segmentation layers. Please specify the layer to use."
             )
-    l = get_layer(state, "seg")
+    l = get_layer(state, seg_layer)
+    if "graphOperationMarker" not in l:
+        raise ValueError(
+            f"Segmentation layer '{seg_layer}' has no multicut points "
+            "(no graphOperationMarker)."
+        )
     pts = []
     svids = []
     side = []
@@ -1294,6 +1326,27 @@ def layer_dataframe(state: dict, include_archived: bool = True) -> pd.DataFrame:
     )
 
 
+_ANNOTATION_COLUMNS = [
+    "layer",
+    "anno_type",
+    "point",
+    "pointB",
+    "linked_segmentation",
+    "tags",
+    "anno_id",
+    "group_id",
+    "description",
+]
+_SPLIT_COLUMNS = [c for c in _ANNOTATION_COLUMNS if c != "pointB"] + [
+    "point_x",
+    "point_y",
+    "point_z",
+    "pointB_x",
+    "pointB_y",
+    "pointB_z",
+]
+
+
 def annotation_dataframe(
     state: dict,
     expand_tags: bool = False,
@@ -1340,6 +1393,10 @@ def annotation_dataframe(
         )
         for ln in layers
     ]
+    if not dfs:
+        return pd.DataFrame(
+            columns=_SPLIT_COLUMNS if split_points else _ANNOTATION_COLUMNS
+        )
     return pd.concat(dfs, ignore_index=True)
 
 
